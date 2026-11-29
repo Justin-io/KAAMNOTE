@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { registerSW } from 'virtual:pwa-register';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -17,20 +16,23 @@ export function usePWAInstall() {
   useEffect(() => {
     if (!swRegistered && typeof window !== 'undefined') {
       swRegistered = true;
-      try {
-        registerSW({
-          immediate: true,
-          onOfflineReady() {
-            setOfflineReady(true);
-          },
+      import('virtual:pwa-register')
+        .then(({ registerSW }) => {
+          registerSW({
+            immediate: true,
+            onOfflineReady() {
+              setOfflineReady(true);
+            },
+          });
+        })
+        .catch(() => {
+          // Service worker registration optional in non-Vite / test environments
         });
-      } catch {
-        // Service worker registration optional in non-SW environments
-      }
     }
 
     const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(display-mode: standalone)').matches) ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(isStandalone);
 

@@ -213,7 +213,6 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Check server operating mode status & Firebase Auth listener on boot
   useEffect(() => {
     refreshSystemStatus();
-    testFirestoreConnection();
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
@@ -326,9 +325,10 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [jobs, followups, pendingSyncCount, effectiveUid, isHydrating]);
 
-  // Attach real Firestore listeners when authenticated with Firebase
+  // Attach real Firestore listeners only when authenticated with Firebase
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
+    testFirestoreConnection();
     const uid = firebaseUser.uid;
 
     const unsub = subscribeToUserWorkspace(uid, {

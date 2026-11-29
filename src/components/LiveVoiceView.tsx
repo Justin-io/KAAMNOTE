@@ -4,7 +4,6 @@ import {
   Mic,
   MicOff,
   Square,
-  Volume2,
   CheckCircle2,
   AlertTriangle,
   Radio,
@@ -13,15 +12,20 @@ import {
   UserCheck,
   ShieldCheck,
   RefreshCw,
+  Cpu,
+  ShieldAlert,
 } from 'lucide-react';
 import { useKaamnote } from '../context/KaamnoteContext';
 import { LiveSessionManager } from '../lib/LiveSessionManager';
-import { Customer, LiveVoiceState } from '../types/kaamnote';
-import { getAuthTokenHeader } from '../lib/firebase';
+import { parseVoiceUtteranceService } from '../services/kaamnoteService';
+import {
+  Customer,
+  LiveVoiceState,
+  MicrophonePermissionState,
+} from '../types/kaamnote';
 import {
   calculateJobGrandTotal,
   calculateWarrantyExpiry,
-  matchCustomerByNameOrArea,
 } from '../engines/domainEngines';
 
 interface TranscriptTurn {
@@ -29,40 +33,43 @@ interface TranscriptTurn {
   speaker: 'TECHNICIAN' | 'KAAMNOTE' | 'SYSTEM';
   text: string;
   timestamp: string;
+  modeTag?: 'DEMO' | 'LIVE_AI';
 }
 
 interface LiveVoiceViewProps {
   onOpenJobConfirmation: () => void;
+  onNavigateToSettings?: () => void;
 }
 
 const STATE_LABELS: Record<LiveVoiceState, { label: string; description: string }> = {
   IDLE: {
-    label: 'Idle — Wake-Word Standby',
-    description: 'Say "Hey KAAMNOTE" or tap Start Live Session. Zero idle audio leaves your device.',
+    label: 'Standby — Ready for Voice or Utterance',
+    description:
+      'Tap Start Listening, hold Push-to-Talk, or use quick Manglish/English prompts below.',
   },
   WAKE_WORD_DETECTED: {
     label: 'Wake Phrase Detected',
-    description: '"Hey KAAMNOTE" spotted locally via foreground AudioWorklet.',
+    description: '"Hey KAAMNOTE" spotted locally in foreground.',
   },
   CONNECTING: {
-    label: 'Connecting Gemini 3.8 Live',
+    label: 'Connecting Live Voice Session',
     description: 'Establishing authenticated bidirectional audio WebSocket...',
   },
   LISTENING: {
-    label: 'Listening (16kHz PCM)',
+    label: 'Listening (Local 16kHz AudioWorklet)',
     description: 'Speak naturally in Malayalam, English, or Manglish.',
   },
   USER_SPEAKING: {
     label: 'Technician Speaking',
-    description: 'Capturing voice activity & streaming live audio...',
+    description: 'Capturing voice activity...',
   },
   PROCESSING: {
-    label: 'Reasoning & Extracting',
-    description: 'Grounded against your verified customer and equipment records.',
+    label: 'Extracting Structured Record',
+    description: 'Matching customer records & computing totals deterministically in TypeScript.',
   },
   ASSISTANT_SPEAKING: {
-    label: 'KAAMNOTE Speaking (24kHz)',
-    description: 'Speak at any time to interrupt (barge-in enabled).',
+    label: 'KAAMNOTE Speaking',
+    description: 'Interrupt at any time (barge-in enabled).',
   },
   INTERRUPTED: {
     label: 'Assistant Interrupted',
@@ -70,25 +77,34 @@ const STATE_LABELS: Record<LiveVoiceState, { label: string; description: string 
   },
   TOOL_EXECUTING: {
     label: 'Executing Field Tool',
-    description: 'Querying customer records or calculating job totals...',
+    description: 'Querying verified customer records or calculating job totals...',
   },
   RECONNECTING: {
     label: 'Reconnecting Session',
     description: 'Restoring WebSocket session without losing job draft...',
   },
   ERROR: {
-    label: 'Voice Session Fallback Ready',
-    description: 'Use natural voice/text utterance parsing or retry Live WebSocket.',
+    label: 'Fallback Active — Draft Protected',
+    description: 'Continue seamlessly with local deterministic parsing or text input below.',
   },
 };
 
-export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmation }) => {
+export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
+  onOpenJobConfirmation,
+  onNavigateToSettings,
+}) => {
   const {
     effectiveUid,
+    operatingMode,
+    systemStatus,
+    modeNotice,
+    requestModeSwitch,
+    isOnline,
     profile,
     customers,
     jobs,
     followups,
+    recommendations,
     activeCustomer,
     candidateCustomers,
     activeJobDraft,
@@ -99,6 +115,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
   } = useKaamnote();
 
   const [voiceState, setVoiceState] = useState<LiveVoiceState>('IDLE');
+  const [micPermission, setMicPermission] = useState<MicrophonePermissionState>('unknown');
   const [audioLevel, setAudioLevel] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [pushToTalkMode, setPushToTalkMode] = useState(false);
@@ -110,14 +127,45 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
     {
       id: 'welcome_turn',
       speaker: 'KAAMNOTE',
-      text: 'Namaskaram Rajesh! Say "Hey KAAMNOTE" or tap Start Listening. You can speak in Malayalam, English, or Manglish (e.g., "Anil\'s AC is not cooling").',
+      text: `Namaskaram ${profile.displayName}! Running in ${
+        operatingMode === 'LIVE_AI'
+          ? `Live AI Mode (${systemStatus.geminiLiveModel})`
+          : 'Demo Mode (Deterministic Voice Simulation)'
+      }. Speak or tap a prompt like "Anil's AC is not cooling".`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      modeTag: operatingMode,
     },
   ]);
 
   const managerRef = useRef<LiveSessionManager | null>(null);
+  const latestStateRef = useRef({
+    activeCustomer,
+    activeJobDraft,
+    customers,
+    jobs,
+    followups,
+    recommendations,
+    operatingMode,
+    isOnline,
+    effectiveUid,
+  });
+  latestStateRef.current = {
+    activeCustomer,
+    activeJobDraft,
+    customers,
+    jobs,
+    followups,
+    recommendations,
+    operatingMode,
+    isOnline,
+    effectiveUid,
+  };
 
-  const appendTranscript = (speaker: TranscriptTurn['speaker'], text: string) => {
+  const appendTranscript = (
+    speaker: TranscriptTurn['speaker'],
+    text: string,
+    modeTag?: 'DEMO' | 'LIVE_AI'
+  ) => {
     if (!text.trim()) return;
     setTranscripts((prev) => [
       ...prev,
@@ -126,17 +174,78 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
         speaker,
         text: text.trim(),
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        modeTag,
       },
     ]);
+  };
+
+  const handleProcessUtterance = async (spokenText: string) => {
+    const text = spokenText.trim();
+    if (!text) return;
+    const snap = latestStateRef.current;
+
+    setUtteranceInput('');
+    appendTranscript('TECHNICIAN', text);
+
+    if (
+      snap.operatingMode === 'LIVE_AI' &&
+      managerRef.current &&
+      voiceState !== 'IDLE' &&
+      voiceState !== 'ERROR'
+    ) {
+      managerRef.current.sendTextUtterance(text);
+    }
+
+    setIsParsingUtterance(true);
+    setVoiceState('PROCESSING');
+
+    try {
+      const data = await parseVoiceUtteranceService({
+        uid: snap.effectiveUid,
+        transcript: text,
+        mode: snap.operatingMode,
+        isOnline: snap.isOnline,
+        currentDraft: snap.activeJobDraft,
+        activeCustomerId: snap.activeCustomer?.id || snap.activeJobDraft?.customerId || '',
+        customers: snap.customers,
+        jobs: snap.jobs,
+        existingRecommendations: snap.recommendations,
+      });
+
+      if (data.draft) {
+        setActiveJobDraft(data.draft);
+      }
+      if (data.customerMatch?.status === 'AMBIGUOUS') {
+        setCandidateCustomers(data.customerMatch.matches);
+      } else if (data.selectedCustomer) {
+        setActiveCustomer(data.selectedCustomer);
+        setCandidateCustomers([]);
+      }
+      if (data.assistantReply) {
+        appendTranscript('KAAMNOTE', data.assistantReply, data.modeUsed);
+        speakProactiveMessage(data.assistantReply);
+      }
+      if (data.userConfirmedSave) {
+        onOpenJobConfirmation();
+      }
+    } finally {
+      setIsParsingUtterance(false);
+      setVoiceState((prev) => (prev === 'PROCESSING' ? 'IDLE' : prev));
+    }
   };
 
   useEffect(() => {
     const mgr = new LiveSessionManager({
       onStateChange: (st) => setVoiceState(st),
       onAudioLevelChange: (rms) => setAudioLevel(rms),
+      onMicPermissionChange: (perm) => setMicPermission(perm),
       onInputTranscript: (txt) => appendTranscript('TECHNICIAN', txt),
-      onOutputTranscript: (txt) => appendTranscript('KAAMNOTE', txt),
+      onOutputTranscript: (txt) => appendTranscript('KAAMNOTE', txt, 'LIVE_AI'),
+      onDemoSpeechTranscript: (txt) => {
+        handleProcessUtterance(txt);
+      },
       onToolCall: (name, args, result) => {
+        const snap = latestStateRef.current;
         if (name === 'lookupCustomer' && result) {
           if (result.matchStatus === 'AMBIGUOUS' && Array.isArray(result.candidates)) {
             setCandidateCustomers(result.candidates as Customer[]);
@@ -146,18 +255,24 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
           }
         } else if (name === 'updateJobDraft') {
           const totals = calculateJobGrandTotal({
-            partsTotal: Number(args.partsTotal) || activeJobDraft?.partsTotal || 0,
-            labourCharge: Number(args.labourCharge) || activeJobDraft?.labourCharge || 0,
-            otherCharges: activeJobDraft?.otherCharges || 0,
-            discount: activeJobDraft?.discount || 0,
+            partsTotal: Number(args.partsTotal) || snap.activeJobDraft?.partsTotal || 0,
+            labourCharge: Number(args.labourCharge) || snap.activeJobDraft?.labourCharge || 0,
+            otherCharges: snap.activeJobDraft?.otherCharges || 0,
+            discount: snap.activeJobDraft?.discount || 0,
           });
-          const warrantyDays = Number(args.warrantyDays) || activeJobDraft?.warrantyDays || 0;
+          const warrantyDays = Number(args.warrantyDays) || snap.activeJobDraft?.warrantyDays || 0;
           setActiveJobDraft((prev) => ({
             ...prev,
             id: prev?.id || `job_${Date.now()}`,
-            customerName: String(args.customerName || prev?.customerName || activeCustomer?.name || ''),
-            customerId: String(args.customerId || prev?.customerId || activeCustomer?.id || ''),
-            equipment: String(args.equipment || prev?.equipment || activeCustomer?.equipmentSummary || ''),
+            customerName: String(
+              args.customerName || prev?.customerName || snap.activeCustomer?.name || ''
+            ),
+            customerId: String(
+              args.customerId || prev?.customerId || snap.activeCustomer?.id || ''
+            ),
+            equipment: String(
+              args.equipment || prev?.equipment || snap.activeCustomer?.equipmentSummary || ''
+            ),
             complaint: String(args.complaint || prev?.complaint || ''),
             diagnosis: String(args.diagnosis || prev?.diagnosis || ''),
             repairDetails: String(args.repairDetails || prev?.repairDetails || ''),
@@ -166,6 +281,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
             warrantyDays,
             warrantyExpiresAt: calculateWarrantyExpiry(new Date().toISOString(), warrantyDays),
             status: (args.status as 'DIAGNOSIS' | 'COMPLETED') || prev?.status || 'DIAGNOSIS',
+            verificationState: 'INFERRED',
           }));
         } else if (name === 'requestSaveConfirmation') {
           onOpenJobConfirmation();
@@ -180,6 +296,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
       },
     });
 
+    mgr.checkMicrophonePermission();
     mgr.setWakeWordSensitivity(profile.wakeWordSensitivity);
     if (profile.wakeWordEnabled) {
       mgr.startLocalWakeWordMonitor(true);
@@ -196,16 +313,24 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
     setErrorMessage(null);
     setVoiceState('WAKE_WORD_DETECTED');
     appendTranscript('SYSTEM', 'Foreground wake phrase "Hey KAAMNOTE" activated.');
-    speakProactiveMessage("Yes, I'm listening. Are we starting a new service job?");
-    appendTranscript('KAAMNOTE', "Yes, I'm listening. Are we starting a new service job?");
+    speakProactiveMessage("Yes, I'm listening. Tell me the customer and issue.");
+    appendTranscript(
+      'KAAMNOTE',
+      "Yes, I'm listening. Tell me the customer and issue.",
+      operatingMode
+    );
 
     if (managerRef.current) {
       await managerRef.current.triggerWakeWordActivation(
         effectiveUid,
         null,
         { customers, jobs, followups },
-        initialCommand
+        initialCommand,
+        operatingMode === 'LIVE_AI' && systemStatus.liveAiConfigured
       );
+    }
+    if (initialCommand && initialCommand.trim()) {
+      await handleProcessUtterance(initialCommand);
     }
   };
 
@@ -213,19 +338,28 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
     if (!managerRef.current) return;
     if (voiceState === 'IDLE' || voiceState === 'ERROR') {
       setErrorMessage(null);
-      await managerRef.current.connectSession(effectiveUid, null, {
-        customers,
-        jobs,
-        followups,
-      });
+      if (operatingMode === 'LIVE_AI' && systemStatus.liveAiConfigured) {
+        await managerRef.current.connectSession(effectiveUid, null, {
+          customers,
+          jobs,
+          followups,
+        });
+      } else {
+        const res = await managerRef.current.startDemoListeningSession();
+        if (!res.speechApiSupported && !res.errorMessage) {
+          appendTranscript(
+            'SYSTEM',
+            'Demo Mode listening active. Browser SpeechRecognition is unavailable here; tap any quick utterance or type below.'
+          );
+        }
+      }
     } else {
       managerRef.current.disconnectSession();
     }
   };
 
   const handleInterrupt = () => {
-    if (!managerRef.current) return;
-    managerRef.current.interruptPlayback();
+    managerRef.current?.interruptPlayback();
     setVoiceState('INTERRUPTED');
     appendTranscript('SYSTEM', 'Technician interrupted assistant speech.');
   };
@@ -242,174 +376,6 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
     managerRef.current?.setPushToTalkMode(next);
   };
 
-  // Conversational speech/utterance processor supporting both live WebSocket & deterministic + Gemini extraction
-  const handleProcessUtterance = async (spokenText: string) => {
-    const text = spokenText.trim();
-    if (!text) return;
-    setUtteranceInput('');
-    appendTranscript('TECHNICIAN', text);
-
-    // Send to active Gemini 3.8 Live WebSocket if open
-    if (managerRef.current && voiceState !== 'IDLE' && voiceState !== 'ERROR') {
-      managerRef.current.sendTextUtterance(text);
-    }
-
-    setIsParsingUtterance(true);
-    setVoiceState('PROCESSING');
-
-    try {
-      const headers = await getAuthTokenHeader();
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
-      const res = await fetch('/api/voice/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        signal: controller.signal,
-        body: JSON.stringify({
-          transcript: text,
-          currentDraft: activeJobDraft,
-          activeCustomerId: activeCustomer?.id || activeJobDraft?.customerId || '',
-          customersSnapshot: customers,
-          jobsSnapshot: jobs,
-        }),
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data.draft) {
-          setActiveJobDraft(data.draft);
-        }
-        if (data.customerMatch?.status === 'AMBIGUOUS') {
-          setCandidateCustomers(data.customerMatch.matches);
-        } else if (data.selectedCustomer) {
-          setActiveCustomer(data.selectedCustomer);
-          setCandidateCustomers([]);
-        }
-        if (data.assistantReply) {
-          appendTranscript('KAAMNOTE', data.assistantReply);
-          speakProactiveMessage(data.assistantReply);
-        }
-        if (data.userConfirmedSave) {
-          onOpenJobConfirmation();
-        }
-      } else {
-        // Resilient local deterministic fallback when offline or API quota reached
-        applyLocalDeterministicUtteranceParse(text);
-      }
-    } catch {
-      applyLocalDeterministicUtteranceParse(text);
-    } finally {
-      setIsParsingUtterance(false);
-      setVoiceState((prev) => (prev === 'PROCESSING' ? 'LISTENING' : prev));
-    }
-  };
-
-  // Offline / Deterministic fallback parser so field workflow never dead-ends
-  const applyLocalDeterministicUtteranceParse = (text: string) => {
-    const lower = text.toLowerCase();
-
-    // 1. Check customer disambiguation ("Anil")
-    if (lower.includes('anil') && !activeCustomer) {
-      const match = matchCustomerByNameOrArea('Anil', customers);
-      if (match.status === 'AMBIGUOUS') {
-        setCandidateCustomers(match.matches);
-        setActiveJobDraft((prev) => ({
-          ...prev,
-          id: prev?.id || `job_${Date.now()}`,
-          complaint: lower.includes('cooling') || lower.includes('thanda') ? 'AC is not cooling' : prev?.complaint || text,
-          equipment: '1.5 Ton Split AC',
-          status: 'DIAGNOSIS',
-        }));
-        const reply =
-          'I found two customers named Anil: Anil Kumar (Edappally) and Anil Menon (Kakkanad). Which one are you visiting?';
-        appendTranscript('KAAMNOTE', reply);
-        speakProactiveMessage(reply);
-        return;
-      }
-    }
-
-    // 2. Check diagnosis ("capacitor is faulty" / "capacitor poyi")
-    if (lower.includes('capacitor')) {
-      setActiveJobDraft((prev) => ({
-        ...prev,
-        id: prev?.id || `job_${Date.now()}`,
-        customerId: activeCustomer?.id || prev?.customerId || 'cust_anil_edappally',
-        customerName: activeCustomer?.name || prev?.customerName || 'Anil Kumar',
-        customerArea: activeCustomer?.area || prev?.customerArea || 'Edappally, Kochi',
-        equipment: activeCustomer?.equipmentSummary || prev?.equipment || 'Voltas 1.5 Ton Inverter Split AC',
-        complaint: prev?.complaint || 'AC is not cooling',
-        diagnosis: 'The 45/5 uF outdoor run capacitor is faulty',
-        status: 'DIAGNOSIS',
-      }));
-      const reply =
-        "I've added the diagnosis: faulty outdoor capacitor. Is the replacement completed, or is it still pending?";
-      appendTranscript('KAAMNOTE', reply);
-      speakProactiveMessage(reply);
-      return;
-    }
-
-    // 3. Check parts & labour ("parts 420, labour 500")
-    const partsMatch = lower.match(/parts?\s*(\d+)/);
-    const labourMatch = lower.match(/labou?r\s*(\d+)/);
-    if (partsMatch || labourMatch) {
-      const partsVal = partsMatch ? Number(partsMatch[1]) : activeJobDraft?.partsTotal || 0;
-      const labourVal = labourMatch ? Number(labourMatch[1]) : activeJobDraft?.labourCharge || 0;
-      const totals = calculateJobGrandTotal({
-        partsTotal: partsVal,
-        labourCharge: labourVal,
-        otherCharges: activeJobDraft?.otherCharges || 0,
-        discount: activeJobDraft?.discount || 0,
-      });
-      setActiveJobDraft((prev) => ({
-        ...prev,
-        ...totals,
-        partsSummary: partsVal > 0 ? `Dual Run Capacitor (₹${partsVal})` : prev?.partsSummary || '',
-        repairDetails: 'Replaced faulty capacitor and tested compressor load.',
-        status: 'COMPLETED',
-      }));
-      const reply = `The recorded total is ${totals.grandTotal} rupees (Parts ₹${totals.partsTotal} + Labour ₹${totals.labourCharge}). Would you like to add a warranty period?`;
-      appendTranscript('KAAMNOTE', reply);
-      speakProactiveMessage(reply);
-      return;
-    }
-
-    // 4. Check warranty ("90 days")
-    const warrantyMatch = lower.match(/(\d+)\s*days?/);
-    if (warrantyMatch) {
-      const days = Number(warrantyMatch[1]);
-      setActiveJobDraft((prev) => ({
-        ...prev,
-        warrantyDays: days,
-        warrantyExpiresAt: calculateWarrantyExpiry(new Date().toISOString(), days),
-      }));
-      const reply = `Added a ${days}-day warranty. Your job is ready. Shall I save it?`;
-      appendTranscript('KAAMNOTE', reply);
-      speakProactiveMessage(reply);
-      return;
-    }
-
-    // 5. Check save confirmation ("yes" / "save")
-    if (lower === 'yes' || lower.includes('save it') || lower.includes('confirm')) {
-      const reply = 'Opening your structured job confirmation sheet for final review and save.';
-      appendTranscript('KAAMNOTE', reply);
-      speakProactiveMessage(reply);
-      onOpenJobConfirmation();
-      return;
-    }
-
-    // Default update
-    setActiveJobDraft((prev) => ({
-      ...prev,
-      id: prev?.id || `job_${Date.now()}`,
-      complaint: prev?.complaint ? prev.complaint : text,
-      repairDetails: prev?.complaint ? `${prev.repairDetails || ''} ${text}`.trim() : prev?.repairDetails || '',
-    }));
-    const reply = 'Understood. Tell me what you found during diagnosis or any parts and labour charges.';
-    appendTranscript('KAAMNOTE', reply);
-    speakProactiveMessage(reply);
-  };
-
   const handleSelectCandidateCustomer = (cust: Customer) => {
     setActiveCustomer(cust);
     setCandidateCustomers([]);
@@ -423,9 +389,9 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
     const prevJobs = jobs.filter((j) => j.customerId === cust.id);
     const prevMsg =
       prevJobs.length > 0
-        ? `Selected ${cust.name} (${cust.area}). His previous service was "${prevJobs[0].diagnosis}". Do you want to review that record, or diagnose first?`
+        ? `Selected ${cust.name} (${cust.area}). Previous service: "${prevJobs[0].diagnosis}". Would you like to review that record, or proceed with diagnosis?`
         : `Selected ${cust.name} (${cust.area}). Tell me what you found.`;
-    appendTranscript('KAAMNOTE', prevMsg);
+    appendTranscript('KAAMNOTE', prevMsg, operatingMode);
     speakProactiveMessage(prevMsg);
   };
 
@@ -433,33 +399,46 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left 7 Cols: Live Voice Orb, State Machine, Waveform & Conversation Stream */}
+      {/* Left 7 Cols: Voice Stage, Waveform & Bilingual Transcription */}
       <div className="lg:col-span-7 flex flex-col gap-5">
-        {/* Frosted Glass Live Voice Stage */}
         <section
-          aria-label="Live Voice Companion Control"
-          className="rounded-3xl bg-white/85 backdrop-blur-md border border-stone-200/90 shadow-sm p-6"
+          aria-label="Voice Companion Control"
+          className="rounded-3xl bg-white/85 backdrop-blur-md border border-stone-200/90 shadow-sm p-5 sm:p-6"
         >
+          {/* Mode Transparency Header */}
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-stone-100">
             <div>
-              <div className="text-xs font-medium text-stone-500">
-                Gemini 3.8 Live · Bidirectional Audio · Foreground Wake-Word
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-stone-500">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold ${
+                    operatingMode === 'LIVE_AI'
+                      ? 'bg-emerald-900 text-white'
+                      : 'bg-stone-100 text-stone-800 border border-stone-200'
+                  }`}
+                >
+                  <Cpu className="w-3 h-3" />
+                  {operatingMode === 'LIVE_AI'
+                    ? `Live AI Mode · ${systemStatus.geminiLiveModel}`
+                    : 'Demo Mode · Deterministic Simulation'}
+                </span>
+                <span>·</span>
+                <span>Mic: {micPermission}</span>
               </div>
-              <h2 className="text-xl font-bold text-stone-900 mt-0.5">{stateInfo.label}</h2>
+              <h2 className="text-xl font-bold text-stone-900 mt-1">{stateInfo.label}</h2>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => handleWakeTrigger()}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl border border-emerald-800/20 bg-emerald-950/5 text-emerald-950 text-xs font-semibold hover:bg-emerald-950/10 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[42px] px-3.5 py-2 rounded-xl border border-emerald-800/20 bg-emerald-950/5 text-emerald-950 text-xs font-semibold hover:bg-emerald-950/10 transition-colors whitespace-nowrap shrink-0"
               >
                 Say “Hey KAAMNOTE”
               </button>
               <button
                 type="button"
                 onClick={handleTogglePushToTalkMode}
-                className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`min-h-[42px] px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   pushToTalkMode
                     ? 'bg-stone-900 text-white border-stone-900'
                     : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
@@ -469,6 +448,30 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
               </button>
             </div>
           </div>
+
+          {!systemStatus.liveAiConfigured && (
+            <div className="mt-3 p-3 rounded-xl bg-stone-50 border border-stone-200/80 text-xs text-stone-700 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-emerald-900 shrink-0" />
+                <span>
+                  {modeNotice || 'Live AI credentials not configured — running in Demo Mode'}.
+                  Simulated voice prompts and local speech recognition work immediately without keys.
+                </span>
+              </div>
+              {onNavigateToSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestModeSwitch('LIVE_AI');
+                    onNavigateToSettings();
+                  }}
+                  className="text-emerald-900 font-semibold hover:underline shrink-0"
+                >
+                  Check Config
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Central Acoustic Waveform & Microphone Control */}
           <div className="py-7 flex flex-col items-center justify-center text-center">
@@ -509,11 +512,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
               </button>
             </div>
 
-            {/* 12-Bar Acoustic Waveform Visualizer */}
-            <div
-              className="mt-5 h-8 flex items-center justify-center gap-1.5"
-              aria-hidden="true"
-            >
+            <div className="mt-5 h-8 flex items-center justify-center gap-1.5" aria-hidden="true">
               {[0.3, 0.6, 0.9, 0.5, 1.0, 0.7, 0.85, 0.4, 0.95, 0.6, 0.5, 0.3].map((weight, idx) => {
                 const active =
                   voiceState === 'USER_SPEAKING' ||
@@ -541,7 +540,6 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
 
             <p className="mt-3 text-sm text-stone-600 max-w-md">{stateInfo.description}</p>
 
-            {/* Primary Live Session Action Row */}
             <div className="mt-5 grid grid-cols-1 sm:flex sm:flex-wrap items-center justify-center gap-2.5 w-full sm:w-auto">
               <button
                 type="button"
@@ -549,8 +547,10 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
                 className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 transition-colors flex items-center justify-center"
               >
                 {voiceState === 'IDLE' || voiceState === 'ERROR'
-                  ? 'Start Live Listening'
-                  : 'End Live Session'}
+                  ? operatingMode === 'LIVE_AI'
+                    ? 'Start Live AI Listening'
+                    : 'Start Demo Mic Listening'
+                  : 'Stop Listening & Release Mic'}
               </button>
 
               {pushToTalkMode && (
@@ -609,21 +609,24 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
             </div>
 
             {errorMessage && (
-              <div className="mt-4 w-full rounded-xl bg-amber-50 border border-amber-200/80 p-3 text-left flex items-start gap-2.5">
+              <div
+                role="alert"
+                className="mt-4 w-full rounded-xl bg-amber-50 border border-amber-200/80 p-3 text-left flex items-start gap-2.5"
+              >
                 <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div className="text-xs text-amber-900">
-                  <span className="font-semibold">Live Stream Notice:</span> {errorMessage}. You can
-                  continue speaking or using quick Malayalam-English voice prompts below without data
-                  loss.
+                  <span className="font-semibold">Audio / Permission Notice:</span> {errorMessage}
                 </div>
               </div>
             )}
           </div>
 
-          {/* Interactive Malayalam-English Quick Voice Prompts for 3-Minute Demo Flow */}
+          {/* Interactive Malayalam-English Quick Voice Prompts */}
           <div className="pt-4 border-t border-stone-100">
             <div className="text-xs font-semibold text-stone-500 mb-2.5">
-              Quick Malayalam-English Field Utterances (Tap or Speak):
+              {operatingMode === 'LIVE_AI'
+                ? 'Sample Field Utterances (Tap or Speak):'
+                : 'Simulated Manglish / English Voice Turns (Deterministic Demo):'}
             </div>
             <div className="flex flex-wrap gap-2">
               {[
@@ -645,7 +648,6 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
               ))}
             </div>
 
-            {/* Spoken / Typed Utterance Bar */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -680,7 +682,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
           </div>
         </section>
 
-        {/* Ambiguous Customer Disambiguation Card (e.g. Two customers named Anil) */}
+        {/* Ambiguous Customer Disambiguation Card */}
         <AnimatePresence>
           {candidateCustomers.length > 1 && (
             <motion.section
@@ -722,14 +724,14 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
           )}
         </AnimatePresence>
 
-        {/* Live Transcription Feed */}
+        {/* Conversation Transcription Stream */}
         <section
           aria-label="Conversation Transcription Stream"
           className="rounded-2xl bg-white border border-stone-200/90 p-5"
         >
           <div className="flex items-center justify-between pb-3 border-b border-stone-100">
             <h3 className="text-sm font-bold text-stone-900">
-              Live Conversation & Bilingual Transcription
+              Conversation & Bilingual Transcription
             </h3>
             <span className="text-xs text-stone-500">Malayalam · English · Manglish</span>
           </div>
@@ -748,9 +750,9 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
                 <div className="flex items-center justify-between text-xs text-stone-500 mb-1">
                   <span className="font-semibold">
                     {t.speaker === 'TECHNICIAN'
-                      ? 'Rajesh (Technician)'
+                      ? `${profile.displayName} (Technician)`
                       : t.speaker === 'KAAMNOTE'
-                      ? 'KAAMNOTE Companion'
+                      ? `KAAMNOTE (${t.modeTag === 'LIVE_AI' ? 'Live AI' : 'Demo Simulation'})`
                       : 'System Event'}
                   </span>
                   <span className="font-mono tabular-nums">{t.timestamp}</span>
@@ -762,7 +764,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
         </section>
       </div>
 
-      {/* Right 5 Cols: Real-Time Context Engine & Structured Job Extraction Preview */}
+      {/* Right 5 Cols: Extracted Structured Job Preview & Provenance */}
       <div className="lg:col-span-5 flex flex-col gap-5">
         <section
           aria-label="Context Engine Active State"
@@ -771,22 +773,29 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
           <div className="flex items-center justify-between pb-3 border-b border-stone-100">
             <div>
               <span className="text-xs font-medium text-emerald-900">
-                Context & Reasoning Engine
+                Context & Reasoning Extraction
               </span>
               <h3 className="text-base font-bold text-stone-900">
-                Live Extracted Service Record
+                Extracted Service Job Preview
               </h3>
             </div>
-            <span className="text-xs text-stone-500 font-mono tabular-nums">
-              {activeJobDraft?.verificationState || 'INFERRED'}
-            </span>
+            <div className="text-right">
+              <span className="text-xs text-stone-700 font-mono font-semibold">
+                {activeJobDraft?.verificationState || 'INFERRED'}
+              </span>
+              {activeJobDraft?.extractionConfidence != null && (
+                <div className="text-[11px] font-mono text-stone-500">
+                  Conf: {Math.round(activeJobDraft.extractionConfidence * 100)}%
+                  {activeJobDraft.sourceLanguage ? ` · ${activeJobDraft.sourceLanguage}` : ''}
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Epistemic Truth Notice */}
           <div className="mt-3 text-xs text-stone-600 flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-emerald-800 shrink-0" />
             <span>
-              Confirmed facts come from Firestore. Spoken extractions remain editable drafts until you
+              Confirmed facts come from stored records. Extracted drafts remain editable until you
               authorize save.
             </span>
           </div>
@@ -818,7 +827,10 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
                   'Awaiting equipment details'}
               </div>
               <div className="text-xs text-stone-500 mt-0.5">
-                Stage: <span className="font-semibold text-stone-800">{activeJobDraft?.status || 'DRAFT'}</span>
+                Stage:{' '}
+                <span className="font-semibold text-stone-800">
+                  {activeJobDraft?.status || 'DRAFT'}
+                </span>
               </div>
             </div>
 
@@ -864,11 +876,23 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
               </div>
               <div className="mt-3 pt-2.5 border-t border-emerald-900/10 flex items-center justify-between">
                 <span className="text-xs font-medium text-stone-700">Recorded Grand Total</span>
-                <span className="font-mono tabular-nums text-lg font-bold text-emerald-950">
+                <span
+                  data-testid="voice-preview-grand-total"
+                  className="font-mono tabular-nums text-lg font-bold text-emerald-950"
+                >
                   ₹{activeJobDraft?.grandTotal ?? 0}
                 </span>
               </div>
             </div>
+
+            {activeJobDraft?.sourceTranscript && (
+              <div className="p-3 rounded-xl bg-stone-50 border border-stone-200/60 text-xs">
+                <div className="text-stone-500 font-semibold">Transcript Provenance</div>
+                <p className="text-stone-700 mt-1 whitespace-pre-line font-mono text-[11px]">
+                  {activeJobDraft.sourceTranscript}
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="mt-5 flex items-center gap-3">
@@ -883,7 +907,6 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
           </div>
         </section>
 
-        {/* Previous Repair Grounded Context Card when Active Customer has history */}
         {activeCustomer && (
           <section
             aria-label="Grounded Customer Repair Memory"
@@ -893,23 +916,30 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({ onOpenJobConfirmat
               <Sparkles className="w-4 h-4" />
               <span>Episodic Memory · Previous Repair for {activeCustomer.name}</span>
             </div>
-            {jobs
-              .filter((j) => j.customerId === activeCustomer.id)
-              .slice(0, 2)
-              .map((prevJob) => (
-                <div key={prevJob.id} className="mt-2.5 pt-2.5 border-t border-stone-100 text-xs">
-                  <div className="font-semibold text-stone-900">
-                    {prevJob.equipment} · {prevJob.status}
+            {jobs.filter((j) => j.customerId === activeCustomer.id).length === 0 ? (
+              <p className="text-xs text-stone-500 mt-2">
+                No previous repair records on file for {activeCustomer.name}.
+              </p>
+            ) : (
+              jobs
+                .filter((j) => j.customerId === activeCustomer.id)
+                .slice(0, 2)
+                .map((prevJob) => (
+                  <div key={prevJob.id} className="mt-2.5 pt-2.5 border-t border-stone-100 text-xs">
+                    <div className="font-semibold text-stone-900">
+                      {prevJob.equipment} · {prevJob.status} ({prevJob.verificationState})
+                    </div>
+                    <p className="text-stone-600 mt-0.5">
+                      Diagnosis:{' '}
+                      <span className="text-stone-900 font-medium">{prevJob.diagnosis}</span>
+                    </p>
+                    <p className="text-stone-500 mt-0.5 font-mono tabular-nums">
+                      Parts: {prevJob.partsSummary} · Total: ₹{prevJob.grandTotal} · Warranty
+                      expires: {prevJob.warrantyExpiresAt || 'N/A'}
+                    </p>
                   </div>
-                  <p className="text-stone-600 mt-0.5">
-                    Diagnosis: <span className="text-stone-900 font-medium">{prevJob.diagnosis}</span>
-                  </p>
-                  <p className="text-stone-500 mt-0.5 font-mono tabular-nums">
-                    Parts: {prevJob.partsSummary} · Total: ₹{prevJob.grandTotal} · Warranty expires:{' '}
-                    {prevJob.warrantyExpiresAt || 'N/A'}
-                  </p>
-                </div>
-              ))}
+                ))
+            )}
           </section>
         )}
       </div>

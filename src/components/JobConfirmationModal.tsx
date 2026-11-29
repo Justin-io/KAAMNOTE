@@ -2,27 +2,39 @@ import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { CheckCircle2, ShieldAlert, Calculator, X, CalendarCheck } from 'lucide-react';
+import {
+  CheckCircle2,
+  ShieldAlert,
+  Calculator,
+  X,
+  CalendarCheck,
+  Plus,
+  Trash2,
+  Lock,
+} from 'lucide-react';
 import { useKaamnote } from '../context/KaamnoteContext';
 import {
   calculateJobGrandTotal,
+  calculatePartsTotal,
   calculateWarrantyExpiry,
 } from '../engines/domainEngines';
-import { JobStatus } from '../types/kaamnote';
+import { JobStatus, PartLineItem } from '../types/kaamnote';
+
+const NEW_CUSTOMER_OPTION = '__NEW_CUSTOMER__';
 
 const jobConfirmationSchema = z.object({
-  customerName: z.string().min(1, 'Customer name is required').max(120),
-  customerArea: z.string().min(1, 'Locality / area is required').max(120),
-  equipment: z.string().min(1, 'Equipment is required').max(160),
-  complaint: z.string().min(1, 'Customer complaint is required').max(500),
-  diagnosis: z.string().min(1, 'Technical diagnosis is required').max(500),
+  customerName: z.string().trim().min(1, 'Customer name is required').max(120),
+  customerArea: z.string().trim().min(1, 'Locality / area is required').max(120),
+  equipment: z.string().trim().min(1, 'Equipment is required').max(160),
+  complaint: z.string().trim().min(1, 'Customer complaint is required').max(500),
+  diagnosis: z.string().trim().min(1, 'Technical diagnosis is required').max(500),
   repairDetails: z.string().max(800),
   partsSummary: z.string().max(500),
-  partsTotal: z.number().min(0),
-  labourCharge: z.number().min(0),
-  otherCharges: z.number().min(0),
-  discount: z.number().min(0),
-  warrantyDays: z.number().min(0).max(1825),
+  partsTotal: z.number().min(0, 'Must be 0 or greater'),
+  labourCharge: z.number().min(0, 'Must be 0 or greater'),
+  otherCharges: z.number().min(0, 'Must be 0 or greater'),
+  discount: z.number().min(0, 'Must be 0 or greater'),
+  warrantyDays: z.number().int().min(0).max(1825),
   status: z.enum(['DRAFT', 'DIAGNOSIS', 'WORK_IN_PROGRESS', 'COMPLETED', 'FOLLOW_UP']),
   scheduleWarrantyFollowUp: z.boolean(),
 });
@@ -40,12 +52,17 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
   onClose,
   onJobSaved,
 }) => {
-  const { activeCustomer, activeJobDraft, customers, saveConfirmedJob, speakProactiveMessage } =
+  const { activeCustomer, activeJobDraft, customers, jobs, saveConfirmedJob, speakProactiveMessage } =
     useKaamnote();
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
-    activeJobDraft?.customerId || activeCustomer?.id || 'cust_anil_edappally'
-  );
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(NEW_CUSTOMER_OPTION);
+  const [partItems, setPartItems] = useState<PartLineItem[]>([]);
+  const [unlockCompleted, setUnlockCompleted] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+
+  const existingSavedJob = activeJobDraft?.id
+    ? jobs.find((j) => j.id === activeJobDraft.id)
+    : undefined;
+  const requiresUnlock = existingSavedJob?.status === 'COMPLETED';
 
   const {
     register,
@@ -57,63 +74,63 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
   } = useForm<JobConfirmationFormValues>({
     resolver: zodResolver(jobConfirmationSchema),
     defaultValues: {
-      customerName: activeJobDraft?.customerName || activeCustomer?.name || 'Anil Kumar',
-      customerArea: activeJobDraft?.customerArea || activeCustomer?.area || 'Edappally, Kochi',
-      equipment:
-        activeJobDraft?.equipment ||
-        activeCustomer?.equipmentSummary ||
-        'Voltas 1.5 Ton Inverter Split AC',
-      complaint: activeJobDraft?.complaint || 'AC is not cooling',
-      diagnosis: activeJobDraft?.diagnosis || 'The 45/5 uF outdoor capacitor is faulty',
-      repairDetails:
-        activeJobDraft?.repairDetails ||
-        'Replaced 45/5 uF dual-run capacitor and verified compressor current draw.',
-      partsSummary: activeJobDraft?.partsSummary || '1x 45/5 uF Dual Run Capacitor (₹420)',
-      partsTotal: activeJobDraft?.partsTotal ?? 420,
-      labourCharge: activeJobDraft?.labourCharge ?? 500,
-      otherCharges: activeJobDraft?.otherCharges ?? 0,
-      discount: activeJobDraft?.discount ?? 0,
-      warrantyDays: activeJobDraft?.warrantyDays ?? 90,
-      status: (activeJobDraft?.status as JobStatus) || 'COMPLETED',
+      customerName: '',
+      customerArea: '',
+      equipment: '',
+      complaint: '',
+      diagnosis: '',
+      repairDetails: '',
+      partsSummary: '',
+      partsTotal: 0,
+      labourCharge: 0,
+      otherCharges: 0,
+      discount: 0,
+      warrantyDays: 0,
+      status: 'COMPLETED',
       scheduleWarrantyFollowUp: true,
     },
   });
 
   useEffect(() => {
-    if (isOpen) {
-      const custId = activeJobDraft?.customerId || activeCustomer?.id || 'cust_anil_edappally';
-      setSelectedCustomerId(custId);
-      reset({
-        customerName: activeJobDraft?.customerName || activeCustomer?.name || 'Anil Kumar',
-        customerArea: activeJobDraft?.customerArea || activeCustomer?.area || 'Edappally, Kochi',
-        equipment:
-          activeJobDraft?.equipment ||
-          activeCustomer?.equipmentSummary ||
-          'Voltas 1.5 Ton Inverter Split AC',
-        complaint: activeJobDraft?.complaint || 'AC is not cooling',
-        diagnosis: activeJobDraft?.diagnosis || 'The 45/5 uF outdoor capacitor is faulty',
-        repairDetails:
-          activeJobDraft?.repairDetails ||
-          'Replaced 45/5 uF dual-run capacitor and verified compressor current draw.',
-        partsSummary:
-          activeJobDraft?.partsSummary ||
-          (activeJobDraft?.partsTotal
-            ? `Capacitor / Parts (₹${activeJobDraft.partsTotal})`
-            : '1x 45/5 uF Dual Run Capacitor (₹420)'),
-        partsTotal: activeJobDraft?.partsTotal ?? 420,
-        labourCharge: activeJobDraft?.labourCharge ?? 500,
-        otherCharges: activeJobDraft?.otherCharges ?? 0,
-        discount: activeJobDraft?.discount ?? 0,
-        warrantyDays: activeJobDraft?.warrantyDays ?? 90,
-        status: (activeJobDraft?.status as JobStatus) || 'COMPLETED',
-        scheduleWarrantyFollowUp: true,
-      });
-    }
-  }, [isOpen, activeJobDraft, activeCustomer, reset]);
+    if (!isOpen) return;
+    const matchedCustomer =
+      customers.find((c) => c.id === activeJobDraft?.customerId) || activeCustomer || null;
+
+    setSelectedCustomerId(matchedCustomer?.id || NEW_CUSTOMER_OPTION);
+    setPartItems(activeJobDraft?.parts || []);
+    setUnlockCompleted(false);
+
+    reset({
+      customerName: activeJobDraft?.customerName || matchedCustomer?.name || '',
+      customerArea: activeJobDraft?.customerArea || matchedCustomer?.area || '',
+      equipment: activeJobDraft?.equipment || matchedCustomer?.equipmentSummary || '',
+      complaint: activeJobDraft?.complaint || '',
+      diagnosis: activeJobDraft?.diagnosis || '',
+      repairDetails: activeJobDraft?.repairDetails || '',
+      partsSummary: activeJobDraft?.partsSummary || '',
+      partsTotal: activeJobDraft?.partsTotal ?? 0,
+      labourCharge: activeJobDraft?.labourCharge ?? 0,
+      otherCharges: activeJobDraft?.otherCharges ?? 0,
+      discount: activeJobDraft?.discount ?? 0,
+      warrantyDays: activeJobDraft?.warrantyDays ?? 0,
+      status: (activeJobDraft?.status as JobStatus) || 'COMPLETED',
+      scheduleWarrantyFollowUp: (activeJobDraft?.warrantyDays ?? 0) > 0,
+    });
+  }, [isOpen, activeJobDraft, activeCustomer, customers, reset]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
-  const watchedParts = Number(watch('partsTotal')) || 0;
+  const lineItemsTotal = partItems.length > 0 ? calculatePartsTotal(partItems) : null;
+  const watchedParts = lineItemsTotal !== null ? lineItemsTotal : Number(watch('partsTotal')) || 0;
   const watchedLabour = Number(watch('labourCharge')) || 0;
   const watchedOther = Number(watch('otherCharges')) || 0;
   const watchedDiscount = Number(watch('discount')) || 0;
@@ -128,31 +145,72 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
 
   const warrantyExpiry = calculateWarrantyExpiry(new Date().toISOString(), watchedWarranty);
 
+  const handleAddPartLine = () => {
+    setPartItems((prev) => [...prev, { name: '', quantity: 1, unitPrice: 0 }]);
+  };
+
+  const handleUpdatePartLine = (idx: number, patch: Partial<PartLineItem>) => {
+    setPartItems((prev) => {
+      const next = prev.map((item, i) => (i === idx ? { ...item, ...patch } : item));
+      const newPartsTotal = calculatePartsTotal(next);
+      setValue('partsTotal', newPartsTotal);
+      const summary = next
+        .filter((p) => p.name.trim())
+        .map((p) => `${p.quantity}x ${p.name} (₹${p.unitPrice * p.quantity})`)
+        .join(', ');
+      if (summary) setValue('partsSummary', summary);
+      return next;
+    });
+  };
+
+  const handleRemovePartLine = (idx: number) => {
+    setPartItems((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (next.length > 0) {
+        setValue('partsTotal', calculatePartsTotal(next));
+      }
+      return next;
+    });
+  };
+
   const onSubmit = async (values: JobConfirmationFormValues) => {
+    if (requiresUnlock && !unlockCompleted) return;
     setIsSaving(true);
     try {
+      const validPartItems = partItems.filter((p) => p.name.trim().length > 0);
+      const finalPartsTotal =
+        validPartItems.length > 0 ? calculatePartsTotal(validPartItems) : values.partsTotal;
+
       const saved = await saveConfirmedJob(
         {
           id: activeJobDraft?.id,
-          customerId: selectedCustomerId,
+          customerId: selectedCustomerId === NEW_CUSTOMER_OPTION ? '' : selectedCustomerId,
           customerName: values.customerName,
           customerArea: values.customerArea,
           equipment: values.equipment,
           complaint: values.complaint,
           diagnosis: values.diagnosis,
           repairDetails: values.repairDetails,
+          parts: validPartItems.length > 0 ? validPartItems : undefined,
           partsSummary: values.partsSummary,
-          partsTotal: values.partsTotal,
+          partsTotal: finalPartsTotal,
           labourCharge: values.labourCharge,
           otherCharges: values.otherCharges,
           discount: values.discount,
           warrantyDays: values.warrantyDays,
           status: values.status,
-          sourceReference: 'Technician Confirmed Voice Record',
+          sourceTranscript: activeJobDraft?.sourceTranscript,
+          sourceLanguage: activeJobDraft?.sourceLanguage,
+          extractionConfidence: activeJobDraft?.extractionConfidence,
+          sourceReference: activeJobDraft?.sourceReference || 'Technician Confirmed Record',
         },
         values.scheduleWarrantyFollowUp
       );
-      speakProactiveMessage('Saved. I have also scheduled a suggested warranty follow-up.');
+      if (values.scheduleWarrantyFollowUp && values.warrantyDays > 0) {
+        speakProactiveMessage('Job record saved and warranty follow-up scheduled.');
+      } else {
+        speakProactiveMessage('Confirmed service job record saved.');
+      }
       onJobSaved(saved.id);
       onClose();
     } finally {
@@ -167,7 +225,7 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
       aria-labelledby="job-confirm-title"
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-stone-950/45 backdrop-blur-sm p-0 sm:p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-2xl max-h-[92vh] sm:max-h-none overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-white border border-stone-200 shadow-xl p-5 sm:p-6 sm:my-8 pb-safe">
+      <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-white border border-stone-200 shadow-xl p-5 sm:p-6 sm:my-8 pb-safe">
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-stone-100">
           <div>
             <span className="text-xs font-semibold text-emerald-900">
@@ -188,11 +246,27 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit(onSubmit)} className="mt-4 space-y-4">
-          {/* Customer Selector & Locality */}
+          {requiresUnlock && (
+            <label className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-2.5 text-xs text-amber-950 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={unlockCompleted}
+                onChange={(e) => setUnlockCompleted(e.target.checked)}
+                className="w-4 h-4 rounded border-amber-400 text-emerald-900"
+              />
+              <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                This job is already <strong>COMPLETED</strong>. Check to explicitly unlock and
+                authorize revision.
+              </span>
+            </label>
+          )}
+
+          {/* Customer Selector & Lifecycle Status */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="confirm-cust-select" className="block text-xs font-semibold text-stone-700 mb-1">
-                Match Existing Customer
+                Customer Record
               </label>
               <select
                 id="confirm-cust-select"
@@ -209,12 +283,12 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
                 }}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 bg-stone-50 text-sm text-stone-900"
               >
+                <option value={NEW_CUSTOMER_OPTION}>+ New / Walk-in Customer</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} — {c.area}
                   </option>
                 ))}
-                <option value={`cust_new_${Date.now()}`}>+ Create New Customer Profile</option>
               </select>
             </div>
 
@@ -244,6 +318,7 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               <input
                 id="confirm-cust-name"
                 type="text"
+                placeholder="e.g. Anil Kumar"
                 {...register('customerName')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
@@ -258,9 +333,13 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               <input
                 id="confirm-cust-area"
                 type="text"
+                placeholder="e.g. Edappally, Kochi"
                 {...register('customerArea')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
+              {errors.customerArea && (
+                <p className="text-xs text-red-600 mt-1">{errors.customerArea.message}</p>
+              )}
             </div>
           </div>
 
@@ -271,9 +350,13 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
             <input
               id="confirm-equipment"
               type="text"
+              placeholder="e.g. Voltas 1.5 Ton Inverter Split AC"
               {...register('equipment')}
               className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
             />
+            {errors.equipment && (
+              <p className="text-xs text-red-600 mt-1">{errors.equipment.message}</p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -284,6 +367,7 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               <input
                 id="confirm-complaint"
                 type="text"
+                placeholder="e.g. AC is not cooling"
                 {...register('complaint')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
@@ -298,6 +382,7 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               <input
                 id="confirm-diagnosis"
                 type="text"
+                placeholder="e.g. Outdoor run capacitor faulty"
                 {...register('diagnosis')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
@@ -315,21 +400,78 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               <input
                 id="confirm-parts-summary"
                 type="text"
+                placeholder="e.g. 1x 45/5 uF Capacitor"
                 {...register('partsSummary')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
             </div>
             <div>
               <label htmlFor="confirm-repair-details" className="block text-xs font-semibold text-stone-700 mb-1">
-                Repair Notes
+                Work Performed / Notes
               </label>
               <input
                 id="confirm-repair-details"
                 type="text"
+                placeholder="e.g. Replaced capacitor and tested amp draw"
                 {...register('repairDetails')}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-stone-200 text-sm text-stone-900"
               />
             </div>
+          </div>
+
+          {/* Optional Itemized Parts Line Items */}
+          <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200/80 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-stone-700">
+                Itemized Parts (Optional)
+              </span>
+              <button
+                type="button"
+                onClick={handleAddPartLine}
+                className="text-xs font-semibold text-emerald-900 hover:underline flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Part Item
+              </button>
+            </div>
+            {partItems.map((item, idx) => (
+              <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                <input
+                  type="text"
+                  placeholder="Part name"
+                  value={item.name}
+                  onChange={(e) => handleUpdatePartLine(idx, { name: e.target.value })}
+                  className="col-span-6 min-h-[38px] px-2.5 py-1 rounded-lg border border-stone-200 bg-white text-xs"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  aria-label="Part quantity"
+                  value={item.quantity}
+                  onChange={(e) =>
+                    handleUpdatePartLine(idx, { quantity: Math.max(0, Number(e.target.value) || 0) })
+                  }
+                  className="col-span-2 min-h-[38px] px-2 py-1 rounded-lg border border-stone-200 bg-white text-xs font-mono"
+                />
+                <input
+                  type="number"
+                  min={0}
+                  aria-label="Part unit price"
+                  value={item.unitPrice}
+                  onChange={(e) =>
+                    handleUpdatePartLine(idx, { unitPrice: Math.max(0, Number(e.target.value) || 0) })
+                  }
+                  className="col-span-3 min-h-[38px] px-2 py-1 rounded-lg border border-stone-200 bg-white text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleRemovePartLine(idx)}
+                  aria-label="Remove part item"
+                  className="col-span-1 flex items-center justify-center text-stone-500 hover:text-red-600"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
           </div>
 
           {/* Financial Inputs + Deterministic Total */}
@@ -354,6 +496,7 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
                 <input
                   id="confirm-parts-cost"
                   type="number"
+                  readOnly={lineItemsTotal !== null}
                   {...register('partsTotal', { valueAsNumber: true })}
                   className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl border border-stone-200 bg-white font-mono tabular-nums text-sm"
                 />
@@ -413,7 +556,10 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-stone-600">Grand Total:</span>
-                <span className="font-mono tabular-nums text-xl font-bold text-emerald-950">
+                <span
+                  data-testid="modal-grand-total"
+                  className="font-mono tabular-nums text-xl font-bold text-emerald-950"
+                >
                   ₹{calculatedTotals.grandTotal}
                 </span>
               </div>
@@ -442,8 +588,8 @@ export const JobConfirmationModal: React.FC<JobConfirmationModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSaving}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 flex items-center gap-2"
+              disabled={isSaving || (requiresUnlock && !unlockCompleted)}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-2"
             >
               <CheckCircle2 className="w-4 h-4" />
               <span>{isSaving ? 'Saving Record...' : 'Authorize & Save Job Record'}</span>

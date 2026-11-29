@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Shield,
   Mic,
@@ -8,8 +8,10 @@ import {
   RefreshCw,
   LogIn,
   LogOut,
-  Download,
   Activity,
+  Cpu,
+  RotateCcw,
+  CheckCircle2,
 } from 'lucide-react';
 import { useKaamnote } from '../context/KaamnoteContext';
 import { usePWAInstall } from '../hooks/usePWA';
@@ -19,7 +21,12 @@ import { AutonomyLevel } from '../types/kaamnote';
 export const SettingsAndPrivacyView: React.FC = () => {
   const {
     firebaseUser,
-    isDemoMode,
+    authError,
+    operatingMode,
+    systemStatus,
+    modeNotice,
+    requestModeSwitch,
+    refreshSystemStatus,
     isOnline,
     pendingSyncCount,
     profile,
@@ -28,21 +35,125 @@ export const SettingsAndPrivacyView: React.FC = () => {
     logout,
     updateUserProfile,
     syncOfflineQueueNow,
+    resetDemoData,
   } = useKaamnote();
 
   const { offlineReady } = usePWAInstall();
+  const [resetDoneMsg, setResetDoneMsg] = useState<string | null>(null);
+  const [modeFeedback, setModeFeedback] = useState<string | null>(null);
+
+  const handleResetDemo = async () => {
+    await resetDemoData();
+    setResetDoneMsg('Demo workspace reset to clean Kerala sample dataset.');
+    setTimeout(() => setResetDoneMsg(null), 5000);
+  };
 
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-bold text-stone-900">
-          Settings, Autonomy Policy, Offline Resilience & Privacy
+          Settings, Mode Diagnostics, Offline Resilience & Privacy
         </h2>
         <p className="text-xs text-stone-600 mt-0.5">
-          Configure foreground wake-word sensitivity, autonomy authorization gates, offline IndexedDB
-          sync, and Firebase account security.
+          Inspect Live AI configuration status, switch operating modes safely, reset Demo Mode data,
+          and manage autonomy & privacy boundaries.
         </p>
       </div>
+
+      {/* Operating Mode & Configuration Diagnostics */}
+      <section className="rounded-3xl bg-white border border-stone-200/90 p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-stone-100">
+          <div>
+            <span className="text-xs font-semibold text-emerald-900">
+              Runtime Mode & Credential Diagnostics
+            </span>
+            <h3 className="text-base font-bold text-stone-900 flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-emerald-900" />
+              <span>
+                Active Mode: {operatingMode === 'LIVE_AI' ? 'Live AI Mode' : 'Demo Mode (Default)'}
+              </span>
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => refreshSystemStatus()}
+            className="min-h-[38px] px-3 py-1.5 rounded-xl border border-stone-200 bg-stone-50 text-xs font-semibold text-stone-800 hover:bg-stone-100 flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Re-check Server Credentials</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="p-4 rounded-2xl bg-stone-50 border border-stone-200/80 space-y-2">
+            <div className="font-semibold text-stone-900">Server Configuration Status</div>
+            <div className="flex justify-between">
+              <span className="text-stone-500">GEMINI_API_KEY (Server-side)</span>
+              <span className="font-mono font-semibold text-stone-900">
+                {systemStatus.liveAiConfigured ? 'Configured' : 'Not Configured'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-stone-500">GEMINI_LIVE_MODEL</span>
+              <span className="font-mono text-stone-900">{systemStatus.geminiLiveModel}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-stone-500">GEMINI_TEXT_MODEL</span>
+              <span className="font-mono text-stone-900">{systemStatus.geminiTextModel}</span>
+            </div>
+            <p className="pt-1 text-stone-600">{modeNotice}</p>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-stone-50 border border-stone-200/80 space-y-3">
+            <div className="font-semibold text-stone-900">Mode Selection & Demo Reset</div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const res = requestModeSwitch('DEMO');
+                  setModeFeedback(res.message);
+                }}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border ${
+                  operatingMode === 'DEMO'
+                    ? 'bg-emerald-900 text-white border-emerald-900'
+                    : 'bg-white text-stone-800 border-stone-200'
+                }`}
+              >
+                Use Demo Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = requestModeSwitch('LIVE_AI');
+                  setModeFeedback(res.message);
+                }}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border ${
+                  operatingMode === 'LIVE_AI'
+                    ? 'bg-emerald-900 text-white border-emerald-900'
+                    : 'bg-white text-stone-800 border-stone-200'
+                }`}
+              >
+                Enable Live AI Mode
+              </button>
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs font-semibold hover:bg-amber-100 flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset Demo Data</span>
+              </button>
+            </div>
+            {modeFeedback && <p className="text-stone-700 font-medium">{modeFeedback}</p>}
+            {resetDoneMsg && (
+              <p className="text-emerald-900 font-semibold flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{resetDoneMsg}</span>
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Authentication & Technician Profile */}
@@ -50,7 +161,7 @@ export const SettingsAndPrivacyView: React.FC = () => {
           <div className="flex items-center justify-between pb-3 border-b border-stone-100">
             <div>
               <span className="text-xs font-semibold text-emerald-900">
-                Identity & Cloud Firestore Sync
+                Identity & Optional Cloud Sync
               </span>
               <h3 className="text-base font-bold text-stone-900">Technician Account</h3>
             </div>
@@ -75,6 +186,12 @@ export const SettingsAndPrivacyView: React.FC = () => {
             )}
           </div>
 
+          {authError && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              {authError}
+            </div>
+          )}
+
           <div className="space-y-2 text-sm">
             <div className="flex justify-between py-1.5 border-b border-stone-100">
               <span className="text-stone-500">Technician Name</span>
@@ -91,16 +208,15 @@ export const SettingsAndPrivacyView: React.FC = () => {
               <span className="font-medium text-stone-900">{profile.preferredLanguage}</span>
             </div>
             <div className="flex justify-between py-1.5">
-              <span className="text-stone-500">Auth Mode</span>
+              <span className="text-stone-500">Persistence Adapter</span>
               <span className="font-mono text-xs text-emerald-900 font-semibold">
-                {isDemoMode
-                  ? 'Local IndexedDB + Demo Session (Sign in for live multi-device Firestore)'
-                  : `Verified Firebase UID: ${firebaseUser?.uid.slice(0, 10)}...`}
+                {firebaseUser
+                  ? `IndexedDB + Firestore (${firebaseUser.uid.slice(0, 10)}...)`
+                  : 'Local IndexedDB (Zero Credentials Required)'}
               </span>
             </div>
           </div>
 
-          {/* PWA Install & Offline Queue Status */}
           <div className="p-4 rounded-2xl bg-stone-50 border border-stone-200/80 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
@@ -143,7 +259,7 @@ export const SettingsAndPrivacyView: React.FC = () => {
                   <span>Foreground Wake-Word (“Hey KAAMNOTE”)</span>
                 </div>
                 <p className="text-xs text-stone-500">
-                  Local AudioWorklet keyword spotting. Never uploads idle microphone audio.
+                  Local foreground keyword spotting. Never uploads idle microphone audio.
                 </p>
               </div>
               <button
@@ -239,7 +355,7 @@ export const SettingsAndPrivacyView: React.FC = () => {
               <span>Mobile Browser PWA Wake-Word Platform Boundary</span>
             </div>
             <p>
-              Browser PWAs only process microphone audio while foregrounded. When your Android screen
+              Browser PWAs only process microphone audio while foregrounded. When your mobile screen
               is locked or backgrounded, wake-word listening pauses automatically for privacy and OS
               compliance.
             </p>
