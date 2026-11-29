@@ -1,0 +1,28 @@
+# Dependencies & build artifacts
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+
+# Environment & credentials (never commit real keys or service accounts)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*service-account*.json
+*firebase-adminsdk*.json
+
+# Databases, logs & temp files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+tmp/
+.DS_Store
+
+# Test & IDE artifacts
+playwright-report/
+test-results/
+.vercel/

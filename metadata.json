@@ -1,0 +1,6 @@
+{
+  "name": "KAAMNOTE",
+  "description": "Voice-First Proactive Field Intelligence Companion for independent technicians in India.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
