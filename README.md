@@ -1,60 +1,162 @@
-# KAAMNOTE — Voice-First Proactive Field Intelligence Platform
+# KAAMNOTE — Voice-First Proactive Field Intelligence Companion
 
-KAAMNOTE is a mobile-first Progressive Web Application built for independent field technicians in India (initially Kerala — AC & refrigeration technicians, electricians, plumbers, and appliance repair specialists).
+KAAMNOTE is a mobile-first Progressive Web Application designed for independent field technicians and small service businesses in India (AC & refrigeration technicians, electricians, plumbers, and appliance repair specialists).
 
-Instead of forcing technicians with tools in hand to fill out rigid forms, KAAMNOTE operates as a voice-first intelligent companion supporting **Malayalam, English, and Malayalam-English code-switching (Manglish)** through the core operating cycle:
-
-`PERCEIVE → UNDERSTAND → REMEMBER → REASON → ANTICIPATE → SUGGEST → EXECUTE WITH AUTHORISATION → LEARN FROM FEEDBACK`
+Instead of forcing technicians with tools in hand to manage fragmented paper notebooks, memory, phone calls, and WhatsApp threads, KAAMNOTE pairs **voice-first job capture** (English, Malayalam, and Malayalam-English code-switching / *Manglish*) with **contextual customer memory** and **deterministic proactive intelligence**.
 
 ---
 
-## Architecture & Six Logical Engines
+## Problem Statement
 
-1. **Perception Engine (`public/kaamnote-audio-worklet.js`, `src/lib/LiveSessionManager.ts`)**
-   - Uses a 16kHz `AudioWorkletProcessor` to compute frame RMS energy, zero-crossing rate, and 16-bit little-endian PCM chunks.
-   - Performs local foreground keyword spotting for `"Hey KAAMNOTE"` with configurable sensitivity and a 4-second cooldown.
-   - **Privacy Guarantee**: Never streams continuous idle microphone audio to the backend. Includes a manual Push-to-Talk fallback.
-2. **Context Engine (`src/context/KaamnoteContext.tsx`, `src/engines/domainEngines.ts`)**
-   - Maintains verified customer identity, disambiguation candidates (e.g., two customers named *Anil* in Edappally vs Kakkanad), active equipment, lifecycle stage, and editable job draft.
-   - Distinguishes `CONFIRMED` Firestore facts from `INFERRED` conversational extractions.
-3. **Memory Engine (`src/components/ProactiveAndMemoryView.tsx`)**
-   - Stores and retrieves **Episodic** (past visits & repairs), **Semantic** (equipment specifications & capacitor ratings), and **Procedural** (technician-approved diagnostic workflows & pricing) memories.
-   - Every memory item records its source, verification status, confidence score, and supports direct technician correction.
-4. **Reasoning Engine (`server.ts`, `src/engines/domainEngines.ts`)**
-   - Uses Gemini (`gemini-3.8-live` for real-time bidirectional voice and `gemini-4-hydrogen` for structured extraction and grounded Q&A) for natural speech understanding.
-   - All financial totals (`calculateJobGrandTotal`), warranty expiry dates (`calculateWarrantyExpiry`), job status transitions (`canTransitionJobStatus`), and customer disambiguation (`matchCustomerByNameOrArea`) are executed deterministically in TypeScript.
-5. **Proactive Intelligence Engine (`evaluateProactiveRules` in `src/engines/domainEngines.ts`)**
-   - Event-driven deterministic rules detect missing labour charges (`₹0`), returning customer history, repeat component faults (e.g. repeat capacitor failure within warranty), due/overdue warranty follow-ups, and unsynchronized offline drafts.
-   - Enforces deduplication keys (`dedupKey`), priority ranking, explanation of *why* the suggestion appeared, and optional spoken announcements with Quiet Mode suppression.
-6. **Policy & Autonomy Engine (`evaluateActionPolicy` in `src/engines/domainEngines.ts`)**
-   - Implements 4 autonomy levels (`LEVEL 0 OBSERVE` through `LEVEL 3 AUTHORISED EXECUTION`).
-   - Consequential actions (saving job records, modifying financial totals, confirming warranty commitments) require explicit technician authorization and write to an append-only auditable Activity Log.
+Independent technicians handle multiple daily field calls across residential and small commercial sites. Without a fast, zero-friction, offline-resilient workflow:
+- Repeat component faults (such as recurring AC capacitor failures) and prior visit context are forgotten.
+- Labour charges, parts costs, or warranty commitments are missed or miscalculated.
+- Customer follow-ups and warranty checks slip through the cracks.
+- Heavy desktop SaaS CRMs fail on a mobile screen with greasy or occupied hands.
 
 ---
 
-## Important Platform Limitation: Foreground-Only PWA Wake-Word Detection
+## Operating Modes (Clear Separation)
 
-A standard mobile-browser PWA cannot guarantee always-on wake-word detection while backgrounded, screen-locked, or suspended by Android OS power management. KAAMNOTE implements **foreground-only local wake-word detection** (`"Hey KAAMNOTE"`) plus an ergonomic **Push-to-Talk** fallback, and defines a clean `LiveSessionManager` boundary for future native Android Foreground Service integration.
+KAAMNOTE explicitly separates its two operating modes and never silently switches or misrepresents simulated output as live AI:
+
+1. **DEMO MODE (Default — Zero Credentials Required)**
+   - Works immediately after cloning or running `docker compose up --build` with **no `.env` file, no `GEMINI_API_KEY`, and no Firebase credentials**.
+   - Provides realistic Kerala field data (customers, equipment, past repairs, follow-ups), deterministic Manglish/English voice parsing, simulated voice workflow & optional browser SpeechRecognition dictation, deterministic financial calculations, grounded record retrieval, event-driven proactive rules, and full Dexie IndexedDB persistence + Reset Demo Data.
+   - Displays `"Live AI credentials not configured — running in Demo Mode"` whenever server-side credentials are absent.
+
+2. **LIVE AI MODE (Optional — Server-Side Gemini Credentials)**
+   - Activated only when `GEMINI_API_KEY` is configured on the backend server.
+   - Uses the server-side WebSocket bridge (`/api/live/ws`) connecting to Google's Gemini Live API (`GEMINI_LIVE_MODEL`, default `gemini-3.8-live`) for bidirectional 16kHz/24kHz PCM audio + tool calls, and `GEMINI_TEXT_MODEL` (default `gemini-4-hydrogen`) for structured extraction and grounded Q&A.
+   - API keys remain strictly server-side and are validated through Zod schemas; all financial math, warranty expiration, customer disambiguation, and record ownership stay deterministic in TypeScript.
 
 ---
 
-## Three-Minute End-to-End Product Demonstration Flow
+## Six-Layer Logical Architecture
 
-1. **0:00–0:20 — Dashboard & Problem Context**: Open the KAAMNOTE Dashboard showing Rajesh Nair's Kerala field workspace, proactive alerts, and revenue metrics.
-2. **0:20–0:45 — Wake-Word & Live Voice Session**: Navigate to **Live Voice** (or tap **Say "Hey KAAMNOTE"**). KAAMNOTE activates foreground listening and responds: *"Yes, I'm listening. Are we starting a new service job?"*
-3. **0:45–1:15 — Natural Malayalam-English Job Creation & Disambiguation**:
-   - Speak or tap `"Anil's AC is not cooling"`.
-   - KAAMNOTE detects two customers named Anil (*Anil Kumar in Edappally* vs *Anil Menon in Kakkanad*) and prompts you to disambiguate.
-   - Select **Anil Kumar (Edappally)**. KAAMNOTE surfaces his previous October 14 capacitor replacement.
-   - Speak or tap `"The capacitor is faulty"`, then `"Completed. Parts 420, labour 500"`, then `"90 days warranty"`.
-4. **1:15–1:40 — Deterministic Extraction & Human-Approved Confirmation**:
-   - Tap **Review, Edit & Confirm Job Record** (or say `"Yes, save it"`).
-   - Verify the TypeScript-calculated total (`₹920`) and 90-day warranty expiry in the confirmation modal, then click **Authorize & Save Job Record**.
-5. **1:40–2:00 — Grounded Contextual Memory Retrieval**:
-   - Open **Intelligence** -> **Memory & Grounded Q&A** and ask: *"What did I repair at Anil's house last time?"*
-   - KAAMNOTE returns a grounded answer citing specific job record IDs, capacitor specs, and warranty dates.
-6. **2:00–2:45 — Proactive Intelligence Approval & Dismissal**:
-   - Review the **Missing Labour Charge** alert on Thomas Varghese's Daikin Cassette AC job (`₹540` parts, `₹0` labour).
-   - Click **Approve & Execute** to apply the standard `₹500` labour charge and update the job total to `₹1,040`, or dismiss/snooze low-priority alerts.
-7. **2:45–3:00 — Offline Resilience & Audit Log**:
-   - Open **Settings** to inspect the IndexedDB sync status, autonomy level configuration, and the append-only Consequential Activity Log.
+1. **Perception Layer** (`public/kaamnote-audio-worklet.js`, `src/lib/LiveSessionManager.ts`, `src/engines/voice/deterministicVoiceParser.ts`)
+   - Local 16kHz `AudioWorkletProcessor` computing RMS energy and PCM frames, foreground-only `"Hey KAAMNOTE"` wake-phrase matching (`detectWakePhraseInTranscript`), Push-to-Talk, explicit microphone permission states, clean resource release, and bilingual Manglish/English parsing.
+2. **Context Layer** (`src/context/KaamnoteContext.tsx`, `src/engines/domainEngines.ts`)
+   - Tracks active customer, disambiguation candidates (e.g., *Anil Kumar in Edappally* vs *Anil Menon in Kakkanad*), active equipment, repair lifecycle stage, and IndexedDB-backed draft recovery.
+3. **Memory Layer** (`src/engines/memory/memoryEngine.ts`, `src/components/ProactiveAndMemoryView.tsx`)
+   - Stores and retrieves **Episodic**, **Semantic**, and **Procedural** memory items with source citations, verification state (`CONFIRMED` vs `INFERRED`), confidence scores, and technician correction. Refuses to fabricate missing records (`NO_MATCH`).
+4. **Reasoning Layer** (`src/server/app.ts`, `src/lib/validation.ts`)
+   - Uses Gemini or deterministic parsing to interpret speech into Zod-validated drafts (unknowns kept `null`), while deterministic TypeScript functions compute parts totals, grand totals, warranty dates, and status transitions.
+5. **Proactive Intelligence Layer** (`src/engines/proactive/proactiveEngine.ts`)
+   - Event-driven deterministic rules with `dedupKey`, `expiresAt`, and `cooldownUntil` snooze logic:
+     - `REPEAT_FAULT_DETECTED` (repeat capacitor/cooling issues)
+     - `RETURNING_CUSTOMER_HISTORY`
+     - `MISSING_REQUIRED_FIELD` (₹0 labour charge)
+     - `WARRANTY_EXPIRING_SOON` (within 14 days)
+     - `FOLLOWUP_OVERDUE` & `WARRANTY_FOLLOWUP_DUE`
+     - `JOB_INCOMPLETE`
+     - `UNSYNCED_DRAFTS_PENDING`
+     - `JOB_COMPLETED_WARRANTY`
+6. **Execution & Policy Layer** (`evaluateActionPolicy` in `src/engines/domainEngines.ts`, `src/components/JobConfirmationModal.tsx`)
+   - Enforces Autonomy Levels `0`–`3`, requires explicit technician confirmation before saving jobs or modifying completed records, and writes an append-only auditable Activity Log.
+
+---
+
+## Technology Stack
+
+- **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Motion (`motion/react`), Lucide Icons, React Hook Form + Zod (`zod/v4`), Dexie (IndexedDB), `vite-plugin-pwa`.
+- **Backend**: Express 4, Node.js, `ws` WebSocket server, `@google/genai` (server-side only), `firebase-admin` (ID token verification).
+- **Optional Cloud Sync**: Firebase Authentication & Firestore (`firestore.rules` audited with `@firebase/eslint-plugin-security-rules`).
+
+---
+
+## Quick Start (Local Development — Demo Mode)
+
+No `.env` file or API keys are required:
+
+```bash
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`. KAAMNOTE starts in **Demo Mode** with local IndexedDB persistence and full seeded Kerala technician data.
+
+### Production Build & Start Locally
+
+```bash
+npm run build
+npm run start
+```
+
+---
+
+## Docker Setup (Reproducible Submission Startup)
+
+Running KAAMNOTE via Docker Compose starts both the built frontend and Express/WebSocket server on port `3000` with **zero required `.env` file**:
+
+```bash
+docker compose up --build
+```
+
+Then open `http://localhost:3000`.
+
+To optionally run with Live AI enabled in Docker:
+
+```bash
+GEMINI_API_KEY="your-key-here" docker compose up --build
+```
+
+---
+
+## Environment Variables (`.env.example`)
+
+Copy `.env.example` to `.env` **only** if enabling optional Live AI Mode:
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `3000` | HTTP & WebSocket server port |
+| `NODE_ENV` | `development` | Set `production` to serve built `dist/` assets |
+| `APP_URL` | `http://localhost:3000` | Application URL metadata |
+| `GEMINI_API_KEY` | *(unset)* | Server-only Gemini API key. Leave unset for Demo Mode |
+| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Configurable Gemini Live API model identifier |
+| `GEMINI_TEXT_MODEL` | `gemini-4-hydrogen` | Configurable Gemini text extraction & Q&A model |
+| `GEMINI_REQUEST_TIMEOUT_MS` | `12000` | Upstream Gemini request timeout in ms |
+
+---
+
+## Test & Verification Commands
+
+```bash
+npm run lint         # TypeScript check (tsc --noEmit)
+npm run lint:rules   # Firestore security rules lint
+npm test             # All unit, validation, API/WS, IndexedDB, and React UI tests
+npm run build        # Production Vite + PWA bundle
+npm run check        # Runs all four checks sequentially
+```
+
+---
+
+## Three-Minute Feature Walkthrough
+
+1. **Dashboard**: Inspect active jobs, completed revenue (`₹`), pending warranty reminders, prioritized proactive alerts, recent activity, and the `DEMO MODE` indicator.
+2. **Voice Assistant**: Open **Voice** and tap `"Anil's AC is not cooling"` -> KAAMNOTE detects two matching Anils and asks you to disambiguate (*Anil Kumar, Edappally* vs *Anil Menon, Kakkanad*).
+3. **Structured Capture & Deterministic Math**: Select **Anil Kumar**, then tap `"The capacitor is faulty"`, `"Completed. Parts 420, labour 500"`, and `"90 days warranty"` -> TypeScript computes `₹920` and warranty expiry.
+4. **Human Confirmation**: Say/send `"Yes, save it"` -> review/edit in the confirmation modal and click **Authorize & Save Job Record**.
+5. **Grounded Memory Q&A**: Open **Intelligence** and ask *"What did I repair at Anil Kumar's house?"* (returns cited verified records) and *"What did I repair at Ramesh house?"* (returns `NO_MATCH` without fabricating).
+6. **Proactive Intelligence**: Approve/Resolve the missing `₹0` labour charge alert on Thomas Varghese's job (updates total to `₹1,040`), snooze or dismiss alerts, and snooze/complete follow-ups.
+7. **Persistence & Reset**: Reload the page to confirm saved records survive in IndexedDB; use **Settings → Reset Demo Data** anytime to restore the clean dataset.
+
+---
+
+## External Dependencies, Risks & Fallbacks
+
+| Dependency | Purpose | Operational / Pricing Risk | Practical Fallback |
+|---|---|---|---|
+| **Gemini Live API (`gemini-3.8-live`)** | Real-time bidirectional voice & audio | API quota, latency, cellular signal drops, per-minute audio billing | Demo Mode deterministic workflow, Push-to-Talk, text/Manglish parser, local Web Speech dictation |
+| **Gemini Text Model (`gemini-4-hydrogen`)** | Unstructured Manglish parsing & Q&A | Network outage or rate limits (HTTP 429) | Deterministic TypeScript Manglish parser (`deterministicVoiceParser.ts`) & local grounded record search (`memoryEngine.ts`) |
+| **Browser Mic / AudioWorklet / Speech API** | 16kHz capture & foreground wake phrase | Permission denial, browser differences (Safari/iOS Web Speech limits) | Clear permission diagnostics, manual quick utterances, typed input, manual job confirmation form |
+| **Dexie / IndexedDB** | Local-first offline records & drafts | Browser private-mode eviction / storage quota | Optional cloud sync via Firebase Firestore + exportable state |
+| **Firebase Auth & Firestore** | Optional multi-device cloud sync | Requires auth setup & authorized domain | Full offline/local Demo Mode works without Firebase credentials |
+
+---
+
+## Known Limitations & Security Notes
+
+- **Foreground-Only PWA Wake-Word**: Mobile browsers suspend `AudioWorklet` and microphone access when backgrounded or screen-locked. Wake-phrase listening operates strictly in the foreground and never uploads idle audio.
+- **Live AI Verification**: Without a user-supplied `GEMINI_API_KEY`, live calls against Google's Gemini Live endpoint cannot execute; Demo Mode and server fallback paths are verified via automated tests.
+- **Security**: `GEMINI_API_KEY` is never exposed to browser JS (`VITE_*`), `firestore.rules` enforces strict per-user isolation, allowlisted keys, server timestamps, and immutable audit logs, and all AI outputs are validated with Zod before use.
