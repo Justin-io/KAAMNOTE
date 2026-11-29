@@ -127,6 +127,10 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      sourcemap: false,
+      outDir: 'dist',
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

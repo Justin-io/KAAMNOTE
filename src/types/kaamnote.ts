@@ -54,6 +54,8 @@ export interface SystemStatusInfo {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   backendProvider: 'supabase' | 'local-memory';
+  runtimeEnvironment?: 'vercel-serverless' | 'node-server';
+  liveWebSocketSupported?: boolean;
   serverTime: string;
 }
 

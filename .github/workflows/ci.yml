@@ -1,0 +1,41 @@
+name: KAAMNOTE CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Typecheck, Schema, Tests & Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full check suite
+        run: npm run check
+
+      - name: Validate vercel.json and verify no secrets or source maps in dist/
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('vercel.json', 'utf8'))"
+          test ! -f .env
+          if find dist -name '*.map' | grep -q .; then
+            echo "ERROR: Unexpected source maps found in dist/"
+            exit 1
+          fi
+          if grep -rnE "AIza[0-9A-Za-z_-]{20}|sk-[0-9A-Za-z_-]{20}|eyJhbGciOi[0-9A-Za-z_-]{20}|SUPABASE_SERVICE_ROLE_KEY" dist/; then
+            echo "ERROR: Potential secret or server-only key identifier leaked into dist/"
+            exit 1
+          fi

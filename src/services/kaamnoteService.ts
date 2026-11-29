@@ -22,6 +22,8 @@ export const DEFAULT_OFFLINE_SYSTEM_STATUS: SystemStatusInfo = {
   geminiTextModel: 'gemini-4-hydrogen',
   supabaseConfigured: false,
   backendProvider: 'local-memory',
+  runtimeEnvironment: 'node-server',
+  liveWebSocketSupported: true,
   serverTime: new Date().toISOString(),
 };
 

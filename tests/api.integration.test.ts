@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { WebSocket } from 'ws';
+import vercelHandler, { normalizeVercelApiUrl } from '../api/index';
 import { createKaamnoteServer } from '../src/server/app';
 
 async function startTestServer() {
@@ -235,5 +238,57 @@ test('API Integration: WebSocket /api/live/ws fails gracefully with diagnostic m
   } finally {
     await closeTestServer(server);
     if (originalKey !== undefined) process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+test('Vercel Production Adapter: vercel.json, rewrite URL normalization, serverless status & HTTP WS fallback', async () => {
+  const vercelJsonPath = path.resolve(process.cwd(), 'vercel.json');
+  const vercelCfg = JSON.parse(fs.readFileSync(vercelJsonPath, 'utf8')) as {
+    buildCommand: string;
+    outputDirectory: string;
+    rewrites: Array<{ source: string; destination: string }>;
+  };
+  assert.equal(vercelCfg.buildCommand, 'npm run build');
+  assert.equal(vercelCfg.outputDirectory, 'dist');
+  assert.ok(vercelCfg.rewrites.some((r) => r.source.startsWith('/api/')));
+
+  assert.equal(
+    normalizeVercelApiUrl('/api/index?__path=jobs&status=COMPLETED'),
+    '/api/jobs?status=COMPLETED'
+  );
+  assert.equal(normalizeVercelApiUrl('/api/system/status'), '/api/system/status');
+
+  const origVercel = process.env.VERCEL;
+  process.env.VERCEL = '1';
+  const server = http.createServer((req, res) => {
+    vercelHandler(req as never, res as never);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    // Rewritten URL from vercel.json works identically to /api/system/status
+    const statusRes = await fetch(`${baseUrl}/api/index?__path=system/status`);
+    assert.equal(statusRes.status, 200);
+    const statusBody = (await statusRes.json()) as Record<string, unknown>;
+    assert.equal(statusBody.runtimeEnvironment, 'vercel-serverless');
+    assert.equal(statusBody.liveWebSocketSupported, false);
+
+    // /api/live/ws over HTTP in serverless returns clean 501 diagnostic JSON
+    const wsFallbackRes = await fetch(`${baseUrl}/api/live/ws`);
+    assert.equal(wsFallbackRes.status, 501);
+    const wsFallbackBody = (await wsFallbackRes.json()) as Record<string, unknown>;
+    assert.equal(wsFallbackBody.code, 'WEBSOCKET_UNSUPPORTED_IN_SERVERLESS');
+
+    // Unknown API path returns JSON 404 instead of HTML
+    const notFoundRes = await fetch(`${baseUrl}/api/nonexistent-endpoint`);
+    assert.equal(notFoundRes.status, 404);
+    const notFoundBody = (await notFoundRes.json()) as Record<string, unknown>;
+    assert.equal(notFoundBody.error, 'API route not found.');
+  } finally {
+    await closeTestServer(server);
+    if (origVercel !== undefined) process.env.VERCEL = origVercel;
+    else delete process.env.VERCEL;
   }
 });

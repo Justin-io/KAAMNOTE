@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useKaamnote } from '../context/KaamnoteContext';
 import { LiveSessionManager } from '../lib/LiveSessionManager';
+import { getAccessToken } from '../lib/supabase';
 import { parseVoiceUtteranceService } from '../services/kaamnoteService';
 import {
   Customer,
@@ -138,6 +139,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
   ]);
 
   const managerRef = useRef<LiveSessionManager | null>(null);
+  const handleWakeTriggerRef = useRef<(initialCommand?: string) => Promise<void>>(async () => {});
   const latestStateRef = useRef({
     activeCustomer,
     activeJobDraft,
@@ -146,6 +148,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
     followups,
     recommendations,
     operatingMode,
+    systemStatus,
     isOnline,
     effectiveUid,
   });
@@ -157,6 +160,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
     followups,
     recommendations,
     operatingMode,
+    systemStatus,
     isOnline,
     effectiveUid,
   };
@@ -289,7 +293,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
       },
       onWakeWordDetected: (remainder) => {
         appendTranscript('TECHNICIAN', `Hey KAAMNOTE ${remainder}`.trim());
-        handleWakeTrigger(remainder);
+        void handleWakeTriggerRef.current(remainder);
       },
       onError: (msg) => {
         setErrorMessage(msg);
@@ -310,6 +314,7 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
   }, []);
 
   const handleWakeTrigger = async (initialCommand?: string) => {
+    const snap = latestStateRef.current;
     setErrorMessage(null);
     setVoiceState('WAKE_WORD_DETECTED');
     appendTranscript('SYSTEM', 'Foreground wake phrase "Hey KAAMNOTE" activated.');
@@ -317,29 +322,52 @@ export const LiveVoiceView: React.FC<LiveVoiceViewProps> = ({
     appendTranscript(
       'KAAMNOTE',
       "Yes, I'm listening. Tell me the customer and issue.",
-      operatingMode
+      snap.operatingMode
     );
 
+    const liveWsEnabled =
+      snap.operatingMode === 'LIVE_AI' &&
+      snap.systemStatus.liveAiConfigured &&
+      snap.systemStatus.liveWebSocketSupported !== false;
+
     if (managerRef.current) {
+      const token = liveWsEnabled ? await getAccessToken() : null;
       await managerRef.current.triggerWakeWordActivation(
-        effectiveUid,
-        null,
-        { customers, jobs, followups },
+        snap.effectiveUid,
+        token,
+        { customers: snap.customers, jobs: snap.jobs, followups: snap.followups },
         initialCommand,
-        operatingMode === 'LIVE_AI' && systemStatus.liveAiConfigured
+        liveWsEnabled
       );
     }
     if (initialCommand && initialCommand.trim()) {
       await handleProcessUtterance(initialCommand);
     }
   };
+  handleWakeTriggerRef.current = handleWakeTrigger;
 
   const handleToggleLiveSession = async () => {
     if (!managerRef.current) return;
     if (voiceState === 'IDLE' || voiceState === 'ERROR') {
       setErrorMessage(null);
       if (operatingMode === 'LIVE_AI' && systemStatus.liveAiConfigured) {
-        await managerRef.current.connectSession(effectiveUid, null, {
+        if (systemStatus.liveWebSocketSupported === false) {
+          appendTranscript(
+            'SYSTEM',
+            'Serverless HTTPS runtime: continuous /api/live/ws audio WebSocket requires the Node/Docker host. Using local microphone dictation + Gemini HTTPS extraction (/api/voice/parse).',
+            'LIVE_AI'
+          );
+          const res = await managerRef.current.startDemoListeningSession();
+          if (!res.speechApiSupported && !res.errorMessage) {
+            appendTranscript(
+              'SYSTEM',
+              'Local microphone waveform active. Browser SpeechRecognition is unavailable; use quick utterances or text input with Live Gemini HTTPS extraction.'
+            );
+          }
+          return;
+        }
+        const token = await getAccessToken();
+        await managerRef.current.connectSession(effectiveUid, token, {
           customers,
           jobs,
           followups,

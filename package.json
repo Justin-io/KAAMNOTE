@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "description": "KAAMNOTE — Voice-First Multilingual Proactive Field Intelligence Companion for independent technicians in India",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",

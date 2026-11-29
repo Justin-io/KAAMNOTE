@@ -103,6 +103,47 @@ GEMINI_API_KEY="your-key-here" docker compose up --build
 
 ---
 
+## Deploy to Vercel (Production)
+
+KAAMNOTE ships with a dedicated Vercel Serverless configuration ([`vercel.json`](vercel.json)) and Express API entrypoint ([`api/index.ts`](api/index.ts)):
+
+1. Push your local repository to GitHub (see below).
+2. In **Vercel Dashboard → Add New Project**, import your GitHub repository.
+3. Vercel automatically uses the settings from `vercel.json`:
+   - **Framework Preset**: `Vite`
+   - **Build Command**: `npm run build`
+   - **Output Directory**: `dist`
+   - **API Routes (`/api/*`)**: Routed cleanly to `api/index.ts` (`Node 22.x`, `maxDuration: 30s`).
+   - **PWA Headers**: Explicit `Service-Worker-Allowed: /` and `no-cache` headers on `/sw.js`, plus security headers on all routes.
+4. **Zero-Config Demo Mode**: Even with **zero Vercel environment variables**, the deployed app starts immediately in Demo Mode with Dexie IndexedDB persistence in the browser and stateless `/api/*` parsing/assistant endpoints.
+5. **Optional Vercel Environment Variables** *(Project Settings → Environment Variables)*:
+   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` *(Production/Preview Server)*
+   - `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`, `GEMINI_TEXT_MODEL` *(Server-side only)*
+   - If using **Supabase Auth** in production, add `https://<your-project>.vercel.app/**` to **Supabase Dashboard → Authentication → URL Configuration → Redirect URLs**.
+
+> **Vercel Serverless Note on Voice WebSockets**: Vercel Serverless Functions handle all REST endpoints, deterministic engines, Supabase Postgres/RLS sync, PWA caching, and **Gemini HTTPS voice/Q&A extraction** (`/api/voice/parse`, `/api/assistant/query`). Because serverless functions do not host long-lived bidirectional WebSocket servers, `/api/live/ws` returns a clear `501` diagnostic on Vercel and KAAMNOTE automatically uses local AudioWorklet/Web Speech dictation + Gemini HTTPS extraction. Full bidirectional audio streaming over `/api/live/ws` runs on the persistent Node/Docker host (`npm start` or `docker compose up --build`).
+
+---
+
+## Push to GitHub
+
+1. Create a new empty repository on GitHub (or use GitHub CLI):
+
+```bash
+gh repo create kaamnote --public --source=. --remote=origin --push
+```
+
+Or connect an existing remote:
+
+```bash
+git remote add origin https://github.com/<your-username>/kaamnote.git
+git push -u origin main
+```
+
+Every push to `main` and every pull request automatically runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`npm run check`, `vercel.json` validation, and `dist/` secret/source-map checks).
+
+---
+
 ## Environment Variables (`.env.example`)
 
 Copy `.env.example` to `.env` **only** if enabling optional Live AI Mode:

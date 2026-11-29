@@ -107,6 +107,14 @@ export const SettingsAndPrivacyView: React.FC = () => {
                 {systemStatus.supabaseConfigured ? 'Supabase Postgres + RLS' : 'Local Demo Store + IndexedDB'}
               </span>
             </div>
+            <div className="flex justify-between">
+              <span className="text-stone-500">Runtime Host</span>
+              <span className="font-mono text-stone-900">
+                {systemStatus.runtimeEnvironment === 'vercel-serverless'
+                  ? 'Vercel Serverless (HTTPS REST + PWA)'
+                  : 'Node / Docker Server (HTTP + WS)'}
+              </span>
+            </div>
             <p className="pt-1 text-stone-600">{modeNotice}</p>
           </div>
 
