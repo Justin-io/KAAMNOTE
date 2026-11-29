@@ -49,11 +49,11 @@
 ---
 
 ## Slide 6: Architecture, External Dependencies, Risks & Practical Fallbacks
-- **Architecture:** React 19 + TypeScript + Dexie IndexedDB (local-first) + Express/WebSocket backend + optional Firebase Firestore sync.
+- **Architecture:** React 19 + TypeScript + Dexie IndexedDB (local-first) + Express/WebSocket backend + optional Supabase Postgres (with RLS) & Auth sync.
 - **Dependency & Risk Matrix:**
   - *Gemini Live API (`gemini-3.8-live`) & Text Model (`gemini-4-hydrogen`):* Risk of per-minute voice cost, API rate limits, or weak field connectivity. **Fallback:** Push-to-Talk, deterministic Manglish parser (`deterministicVoiceParser.ts`), local grounded lookup (`memoryEngine.ts`), and Demo Mode requiring zero API keys.
   - *Browser Microphone / AudioWorklet / Web Speech API:* Risk of permission denial or OS background suspension. **Fallback:** Explicit foreground-only wake-word boundary, clear permission notices, quick prompts, and manual form entry.
-  - *Cloud Sync (Firebase Firestore):* Risk of offline sites or credential constraints. **Fallback:** Local-first IndexedDB persistence with coalesced sync queue.
+  - *Cloud Backend (Supabase Postgres + Auth + Realtime):* Risk of offline sites or credential constraints. **Fallback:** Local-first IndexedDB persistence + in-memory Demo store with zero credentials required.
 
 ---
 

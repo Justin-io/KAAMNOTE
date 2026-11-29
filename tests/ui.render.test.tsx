@@ -54,7 +54,8 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
         diagnosticMessage: 'Live AI credentials not configured — running in Demo Mode',
         geminiLiveModel: 'gemini-3.8-live',
         geminiTextModel: 'gemini-4-hydrogen',
-        firebaseConfigured: true,
+        supabaseConfigured: false,
+        backendProvider: 'local-memory',
         serverTime: new Date().toISOString(),
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }

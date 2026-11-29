@@ -14,4 +14,8 @@ services:
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_LIVE_MODEL: "${GEMINI_LIVE_MODEL:-gemini-3.8-live}"
       GEMINI_TEXT_MODEL: "${GEMINI_TEXT_MODEL:-gemini-4-hydrogen}"
+      # Optional Supabase Postgres & Auth credentials; local IndexedDB works if omitted
+      SUPABASE_URL: "${SUPABASE_URL:-}"
+      SUPABASE_ANON_KEY: "${SUPABASE_ANON_KEY:-}"
+      SUPABASE_SERVICE_ROLE_KEY: "${SUPABASE_SERVICE_ROLE_KEY:-}"
     restart: unless-stopped

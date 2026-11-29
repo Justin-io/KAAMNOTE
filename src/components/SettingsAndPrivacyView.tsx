@@ -20,7 +20,7 @@ import { AutonomyLevel } from '../types/kaamnote';
 
 export const SettingsAndPrivacyView: React.FC = () => {
   const {
-    firebaseUser,
+    authUser,
     authError,
     operatingMode,
     systemStatus,
@@ -101,6 +101,12 @@ export const SettingsAndPrivacyView: React.FC = () => {
               <span className="text-stone-500">GEMINI_TEXT_MODEL</span>
               <span className="font-mono text-stone-900">{systemStatus.geminiTextModel}</span>
             </div>
+            <div className="flex justify-between">
+              <span className="text-stone-500">Backend Database</span>
+              <span className="font-mono font-semibold text-stone-900">
+                {systemStatus.supabaseConfigured ? 'Supabase Postgres + RLS' : 'Local Demo Store + IndexedDB'}
+              </span>
+            </div>
             <p className="pt-1 text-stone-600">{modeNotice}</p>
           </div>
 
@@ -161,11 +167,11 @@ export const SettingsAndPrivacyView: React.FC = () => {
           <div className="flex items-center justify-between pb-3 border-b border-stone-100">
             <div>
               <span className="text-xs font-semibold text-emerald-900">
-                Identity & Optional Cloud Sync
+                Supabase Auth & Cloud Postgres Sync
               </span>
               <h3 className="text-base font-bold text-stone-900">Technician Account</h3>
             </div>
-            {firebaseUser ? (
+            {authUser ? (
               <button
                 type="button"
                 onClick={logout}
@@ -181,7 +187,7 @@ export const SettingsAndPrivacyView: React.FC = () => {
                 className="min-h-[40px] px-4 py-1.5 rounded-xl bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 flex items-center gap-1.5"
               >
                 <LogIn className="w-3.5 h-3.5" />
-                <span>Sign In with Google</span>
+                <span>Sign In with Supabase</span>
               </button>
             )}
           </div>
@@ -210,8 +216,8 @@ export const SettingsAndPrivacyView: React.FC = () => {
             <div className="flex justify-between py-1.5">
               <span className="text-stone-500">Persistence Adapter</span>
               <span className="font-mono text-xs text-emerald-900 font-semibold">
-                {firebaseUser
-                  ? `IndexedDB + Firestore (${firebaseUser.uid.slice(0, 10)}...)`
+                {authUser
+                  ? `IndexedDB + Supabase Postgres (${authUser.uid.slice(0, 10)}...)`
                   : 'Local IndexedDB (Zero Credentials Required)'}
               </span>
             </div>

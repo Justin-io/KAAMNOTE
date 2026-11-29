@@ -50,7 +50,10 @@ export interface SystemStatusInfo {
   diagnosticMessage: string;
   geminiLiveModel: string;
   geminiTextModel: string;
-  firebaseConfigured: boolean;
+  supabaseConfigured: boolean;
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  backendProvider: 'supabase' | 'local-memory';
   serverTime: string;
 }
 

@@ -1,4 +1,4 @@
-import { getAuthTokenHeader } from '../lib/firebase';
+import { configureSupabaseClient, getAuthTokenHeader } from '../lib/supabase';
 import { parseFieldUtteranceDeterministically } from '../engines/voice/deterministicVoiceParser';
 import { queryGroundedMemory } from '../engines/memory/memoryEngine';
 import {
@@ -20,7 +20,8 @@ export const DEFAULT_OFFLINE_SYSTEM_STATUS: SystemStatusInfo = {
   diagnosticMessage: 'Live AI credentials not configured — running in Demo Mode',
   geminiLiveModel: 'gemini-3.8-live',
   geminiTextModel: 'gemini-4-hydrogen',
-  firebaseConfigured: false,
+  supabaseConfigured: false,
+  backendProvider: 'local-memory',
   serverTime: new Date().toISOString(),
 };
 
@@ -35,6 +36,9 @@ export async function fetchSystemStatus(): Promise<SystemStatusInfo> {
     clearTimeout(timer);
     if (!res.ok) return DEFAULT_OFFLINE_SYSTEM_STATUS;
     const data = (await res.json()) as SystemStatusInfo;
+    if (data.supabaseConfigured && data.supabaseUrl && data.supabaseAnonKey) {
+      configureSupabaseClient(data.supabaseUrl, data.supabaseAnonKey);
+    }
     return data;
   } catch {
     return DEFAULT_OFFLINE_SYSTEM_STATUS;

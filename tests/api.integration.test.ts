@@ -29,10 +29,46 @@ test('API Integration: system status reports Demo Mode cleanly when GEMINI_API_K
     assert.equal(body.defaultMode, 'DEMO');
     assert.equal(body.liveAiConfigured, false);
     assert.equal(body.diagnosticMessage, 'Live AI credentials not configured — running in Demo Mode');
+    assert.equal(body.supabaseConfigured, false);
+    assert.equal(body.backendProvider, 'local-memory');
     assert.equal(typeof body.geminiLiveModel, 'string');
   } finally {
     await closeTestServer(server);
     if (originalKey !== undefined) process.env.GEMINI_API_KEY = originalKey;
+  }
+});
+
+test('API Integration: system status reports Supabase config safely and never leaks service role key', async () => {
+  const origUrl = process.env.SUPABASE_URL;
+  const origAnon = process.env.SUPABASE_ANON_KEY;
+  const origService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  process.env.SUPABASE_URL = 'https://example-project.supabase.co';
+  process.env.SUPABASE_ANON_KEY = 'anon_public_test_key_only';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'super_secret_service_role_key_never_expose';
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const res = await fetch(`${baseUrl}/api/system/status`);
+    assert.equal(res.status, 200);
+    const rawText = await res.text();
+    assert.equal(rawText.includes('super_secret_service_role_key_never_expose'), false);
+
+    const body = JSON.parse(rawText) as Record<string, unknown>;
+    assert.equal(body.supabaseConfigured, true);
+    assert.equal(body.backendProvider, 'supabase');
+    assert.equal(body.supabaseUrl, 'https://example-project.supabase.co');
+    assert.equal(body.supabaseAnonKey, 'anon_public_test_key_only');
+    assert.equal('serviceRoleKey' in body, false);
+    assert.equal('supabaseServiceRoleKey' in body, false);
+  } finally {
+    await closeTestServer(server);
+    if (origUrl !== undefined) process.env.SUPABASE_URL = origUrl;
+    else delete process.env.SUPABASE_URL;
+    if (origAnon !== undefined) process.env.SUPABASE_ANON_KEY = origAnon;
+    else delete process.env.SUPABASE_ANON_KEY;
+    if (origService !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = origService;
+    else delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   }
 });
 
@@ -44,9 +80,14 @@ test('API Integration: enforces auth header and completes full voice parse -> jo
   };
 
   try {
-    // 1. Unauthenticated access rejected
+    // 1. Unauthenticated access and invalid Bearer token rejected
     const unauth = await fetch(`${baseUrl}/api/jobs`);
     assert.equal(unauth.status, 401);
+
+    const badBearer = await fetch(`${baseUrl}/api/jobs`, {
+      headers: { Authorization: 'Bearer invalid.jwt.token' },
+    });
+    assert.equal(badBearer.status, 401);
 
     // 2. Reset demo store
     const resetRes = await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST', headers });

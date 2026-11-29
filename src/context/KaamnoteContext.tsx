@@ -1,12 +1,12 @@
 import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
 import {
-  auth,
+  AuthUser,
   getAuthTokenHeader,
   signInWithGoogle,
   signOutUser,
-  testFirestoreConnection,
-} from '../lib/firebase';
+  subscribeSupabaseAuth,
+  testSupabaseConnection,
+} from '../lib/supabase';
 import {
   enqueueOfflineSyncMutation,
   loadActiveJobDraftFromIndexedDB,
@@ -59,7 +59,7 @@ import { useOnlineStatus } from '../hooks/usePWA';
 import { OperatingMode, SystemStatusInfo } from '../types/kaamnote';
 
 interface KaamnoteContextValue {
-  firebaseUser: User | null;
+  authUser: AuthUser | null;
   authReady: boolean;
   authError: string | null;
   operatingMode: OperatingMode;
@@ -122,7 +122,7 @@ const KaamnoteContext = createContext<KaamnoteContextValue | null>(null);
 
 export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const isOnline = useOnlineStatus();
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [operatingMode, setOperatingMode] = useState<OperatingMode>('DEMO');
@@ -132,7 +132,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
   const [isHydrating, setIsHydrating] = useState(true);
 
-  const effectiveUid = firebaseUser?.uid || 'demo_technician_kerala';
+  const effectiveUid = authUser?.uid || 'demo_technician_kerala';
   const isDemoMode = operatingMode === 'DEMO';
 
   const seed = getKeralaSeedData(effectiveUid);
@@ -210,11 +210,11 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [profile.quietMode]
   );
 
-  // Check server operating mode status & Firebase Auth listener on boot
+  // Check server operating mode status & Supabase Auth listener on boot
   useEffect(() => {
     refreshSystemStatus();
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
+    const unsub = subscribeSupabaseAuth((user) => {
+      setAuthUser(user);
       setAuthReady(true);
     });
     return () => unsub();
@@ -325,11 +325,11 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [jobs, followups, pendingSyncCount, effectiveUid, isHydrating]);
 
-  // Attach real Firestore listeners only when authenticated with Firebase
+  // Attach real Supabase Postgres + Realtime listeners only when authenticated
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-    testFirestoreConnection();
-    const uid = firebaseUser.uid;
+    if (!authReady || !authUser) return;
+    testSupabaseConnection();
+    const uid = authUser.uid;
 
     const unsub = subscribeToUserWorkspace(uid, {
       onProfile: async (remoteProfile) => {
@@ -341,8 +341,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ...initial,
             profile: {
               ...initial.profile,
-              email: firebaseUser.email || initial.profile.email,
-              displayName: firebaseUser.displayName || initial.profile.displayName,
+              email: authUser.email || initial.profile.email,
+              displayName: authUser.displayName || initial.profile.displayName,
             },
           });
         }
@@ -404,7 +404,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
 
     return () => unsub();
-  }, [authReady, firebaseUser]);
+  }, [authReady, authUser]);
 
   const setActiveCustomer = useCallback(
     (cust: Customer | null) => {
@@ -455,8 +455,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const updateUserProfile = async (patch: Partial<UserProfile>) => {
     const updated: UserProfile = { ...profile, ...patch };
     setProfile(updated);
-    if (firebaseUser && isOnline) {
-      await updateUserProfileTransaction(firebaseUser.uid, patch);
+    if (authUser && isOnline) {
+      await updateUserProfileTransaction(authUser.uid, patch);
     }
   };
 
@@ -501,9 +501,9 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         // Optional server cache
       }
 
-      if (firebaseUser) {
+      if (authUser) {
         try {
-          await createCustomerTransaction(firebaseUser.uid, newCust);
+          await createCustomerTransaction(authUser.uid, newCust);
         } catch {
           const pendingCust: Customer = { ...newCust, syncState: 'PENDING_SYNC' };
           await localDb.customers.put(pendingCust);
@@ -559,9 +559,9 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       )
     );
 
-    if (isOnline && firebaseUser) {
+    if (isOnline && authUser) {
       try {
-        await updateCustomerTransaction(firebaseUser.uid, customerId, patch);
+        await updateCustomerTransaction(authUser.uid, customerId, patch);
       } catch {
         if (updatedCust) {
           const pending = { ...updatedCust, syncState: 'PENDING_SYNC' as const };
@@ -591,8 +591,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const deleteCustomer = async (customerId: string) => {
     await localDb.customers.delete(customerId);
     setCustomers((prev) => prev.filter((c) => c.id !== customerId));
-    if (firebaseUser && isOnline) {
-      await deleteCustomerTransaction(firebaseUser.uid, customerId);
+    if (authUser && isOnline) {
+      await deleteCustomerTransaction(authUser.uid, customerId);
     }
   };
 
@@ -809,7 +809,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setCustomers((prev) => prev.map((c) => (c.id === updatedCust!.id ? updatedCust! : c)));
     }
 
-    // 3. Sync to backend & Firestore when online
+    // 3. Sync to backend & Supabase Postgres when online
     if (isOnline) {
       try {
         const headers = await getAuthTokenHeader();
@@ -822,9 +822,9 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         // Local persistence already succeeded
       }
 
-      if (firebaseUser) {
+      if (authUser) {
         try {
-          await saveConfirmedJobAtomicTransaction(firebaseUser.uid, {
+          await saveConfirmedJobAtomicTransaction(authUser.uid, {
             job: confirmedJob,
             memory: newMemory,
             activity: newActivity,
@@ -912,9 +912,9 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         // Ignore API error
       }
 
-      if (firebaseUser) {
+      if (authUser) {
         try {
-          await updateJobTransaction(firebaseUser.uid, jobId, computedPatch);
+          await updateJobTransaction(authUser.uid, jobId, computedPatch);
         } catch {
           const pendingJob: ServiceJob = { ...updatedJob, syncState: 'PENDING_SYNC' };
           await localDb.jobs.put(pendingJob);
@@ -935,8 +935,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const deleteJob = async (jobId: string) => {
     await localDb.jobs.delete(jobId);
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
-    if (firebaseUser && isOnline) {
-      await deleteJobTransaction(firebaseUser.uid, jobId);
+    if (authUser && isOnline) {
+      await deleteJobTransaction(authUser.uid, jobId);
     } else if (!isOnline) {
       const count = await enqueueOfflineSyncMutation({
         ownerId: effectiveUid,
@@ -1056,10 +1056,10 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         // Ignore network error
       }
-      if (firebaseUser) {
+      if (authUser) {
         try {
           await resolveRecommendationAtomicTransaction(
-            firebaseUser.uid,
+            authUser.uid,
             rec.id,
             logItem,
             patchedJob
@@ -1123,8 +1123,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         // Ignore
       }
-      if (firebaseUser) {
-        await updateRecommendationTransaction(firebaseUser.uid, recId, {
+      if (authUser) {
+        await updateRecommendationTransaction(authUser.uid, recId, {
           state: 'DISMISSED',
         });
       }
@@ -1166,8 +1166,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         // Ignore
       }
-      if (firebaseUser) {
-        await updateRecommendationTransaction(firebaseUser.uid, recId, {
+      if (authUser) {
+        await updateRecommendationTransaction(authUser.uid, recId, {
           state: 'SNOOZED',
         });
       }
@@ -1219,8 +1219,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         // Ignore
       }
-      if (firebaseUser) {
-        await updateFollowUpTransaction(firebaseUser.uid, followupId, {
+      if (authUser) {
+        await updateFollowUpTransaction(authUser.uid, followupId, {
           status: 'COMPLETED',
         });
       }
@@ -1271,8 +1271,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         // Ignore
       }
-      if (firebaseUser) {
-        await updateFollowUpTransaction(firebaseUser.uid, followupId, {
+      if (authUser) {
+        await updateFollowUpTransaction(authUser.uid, followupId, {
           status: 'PENDING',
           dueDate: nextDue,
         });
@@ -1299,8 +1299,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setMemories((prev) =>
       prev.map((m) => (m.id === memoryId ? { ...m, ...patch, updatedAt: nowIso } : m))
     );
-    if (firebaseUser && isOnline) {
-      await updateMemoryItemTransaction(firebaseUser.uid, memoryId, patch);
+    if (authUser && isOnline) {
+      await updateMemoryItemTransaction(authUser.uid, memoryId, patch);
     } else if (!isOnline && updated) {
       const count = await enqueueOfflineSyncMutation({
         ownerId: effectiveUid,
@@ -1327,8 +1327,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           if (item.collection === 'jobs') {
             if (item.operation === 'DELETE') {
-              if (firebaseUser) {
-                await deleteJobTransaction(firebaseUser.uid, item.recordId);
+              if (authUser) {
+                await deleteJobTransaction(authUser.uid, item.recordId);
               }
             } else {
               const rawPayload = item.payload as AtomicJobSavePayload & ServiceJob;
@@ -1349,16 +1349,16 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 // Continue
               }
 
-              if (firebaseUser) {
+              if (authUser) {
                 if (rawPayload.job && rawPayload.memory && rawPayload.activity) {
-                  await saveConfirmedJobAtomicTransaction(firebaseUser.uid, {
+                  await saveConfirmedJobAtomicTransaction(authUser.uid, {
                     ...rawPayload,
                     job: syncedJob,
                   });
                 } else if (item.operation === 'UPDATE') {
-                  await updateJobTransaction(firebaseUser.uid, syncedJob.id, syncedJob);
+                  await updateJobTransaction(authUser.uid, syncedJob.id, syncedJob);
                 } else {
-                  await createJobTransaction(firebaseUser.uid, syncedJob);
+                  await createJobTransaction(authUser.uid, syncedJob);
                 }
               }
             }
@@ -1367,17 +1367,17 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const syncedCust: Customer = { ...cust, syncState: 'SYNCED' };
             await localDb.customers.put(syncedCust);
             setCustomers((prev) => prev.map((c) => (c.id === syncedCust.id ? syncedCust : c)));
-            if (firebaseUser) {
+            if (authUser) {
               if (item.operation === 'UPDATE') {
-                await updateCustomerTransaction(firebaseUser.uid, syncedCust.id, syncedCust);
+                await updateCustomerTransaction(authUser.uid, syncedCust.id, syncedCust);
               } else {
-                await createCustomerTransaction(firebaseUser.uid, syncedCust);
+                await createCustomerTransaction(authUser.uid, syncedCust);
               }
             }
           } else if (item.collection === 'followups') {
             const fu = item.payload as FollowUp;
-            if (firebaseUser) {
-              await updateFollowUpTransaction(firebaseUser.uid, fu.id, {
+            if (authUser) {
+              await updateFollowUpTransaction(authUser.uid, fu.id, {
                 reason: fu.reason,
                 dueDate: fu.dueDate,
                 status: fu.status === 'SNOOZED' ? 'PENDING' : fu.status,
@@ -1385,8 +1385,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           } else if (item.collection === 'recommendations') {
             const rec = item.payload as Recommendation;
-            if (firebaseUser) {
-              await updateRecommendationTransaction(firebaseUser.uid, rec.id, {
+            if (authUser) {
+              await updateRecommendationTransaction(authUser.uid, rec.id, {
                 state: rec.state === 'RESOLVED' ? 'APPROVED' : rec.state,
                 priority: rec.priority,
                 explanation: rec.explanation,
@@ -1395,8 +1395,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           } else if (item.collection === 'memories') {
             const mem = item.payload as MemoryItem;
-            if (firebaseUser) {
-              await updateMemoryItemTransaction(firebaseUser.uid, mem.id, {
+            if (authUser) {
+              await updateMemoryItemTransaction(authUser.uid, mem.id, {
                 title: mem.title,
                 content: mem.content,
                 verificationState: mem.verificationState,
@@ -1417,7 +1417,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } finally {
       setIsSyncing(false);
     }
-  }, [isOnline, isSyncing, firebaseUser]);
+  }, [isOnline, isSyncing, authUser]);
 
   const resetDemoData = useCallback(async () => {
     const freshSeed = await resetLocalDatabaseForOwner(effectiveUid);
@@ -1462,7 +1462,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   return (
     <KaamnoteContext.Provider
       value={{
-        firebaseUser,
+        authUser,
         authReady,
         authError,
         operatingMode,

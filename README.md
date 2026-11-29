@@ -21,7 +21,7 @@ Independent technicians handle multiple daily field calls across residential and
 KAAMNOTE explicitly separates its two operating modes and never silently switches or misrepresents simulated output as live AI:
 
 1. **DEMO MODE (Default — Zero Credentials Required)**
-   - Works immediately after cloning or running `docker compose up --build` with **no `.env` file, no `GEMINI_API_KEY`, and no Firebase credentials**.
+   - Works immediately after cloning or running `docker compose up --build` with **no `.env` file, no `GEMINI_API_KEY`, and no Supabase credentials**.
    - Provides realistic Kerala field data (customers, equipment, past repairs, follow-ups), deterministic Manglish/English voice parsing, simulated voice workflow & optional browser SpeechRecognition dictation, deterministic financial calculations, grounded record retrieval, event-driven proactive rules, and full Dexie IndexedDB persistence + Reset Demo Data.
    - Displays `"Live AI credentials not configured — running in Demo Mode"` whenever server-side credentials are absent.
 
@@ -60,8 +60,8 @@ KAAMNOTE explicitly separates its two operating modes and never silently switche
 ## Technology Stack
 
 - **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Motion (`motion/react`), Lucide Icons, React Hook Form + Zod (`zod/v4`), Dexie (IndexedDB), `vite-plugin-pwa`.
-- **Backend**: Express 4, Node.js, `ws` WebSocket server, `@google/genai` (server-side only), `firebase-admin` (ID token verification).
-- **Optional Cloud Sync**: Firebase Authentication & Firestore (`firestore.rules` audited with `@firebase/eslint-plugin-security-rules`).
+- **Backend**: Express 4, Node.js, `ws` WebSocket server, `@google/genai` (server-side only), `@supabase/supabase-js` (Supabase Auth JWT verification + Postgres repository).
+- **Optional Cloud Persistence & Sync**: Supabase (Postgres + Row-Level Security + Supabase Auth + Realtime) migrated via `supabase/migrations/001_kaamnote_schema.sql`.
 
 ---
 
@@ -116,6 +116,9 @@ Copy `.env.example` to `.env` **only** if enabling optional Live AI Mode:
 | `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Configurable Gemini Live API model identifier |
 | `GEMINI_TEXT_MODEL` | `gemini-4-hydrogen` | Configurable Gemini text extraction & Q&A model |
 | `GEMINI_REQUEST_TIMEOUT_MS` | `12000` | Upstream Gemini request timeout in ms |
+| `SUPABASE_URL` | *(unset)* | Optional Supabase project URL |
+| `SUPABASE_ANON_KEY` | *(unset)* | Optional Supabase public anon key (protected by Postgres RLS) |
+| `SUPABASE_SERVICE_ROLE_KEY` | *(unset)* | Optional server-side Supabase service role key (never exposed to client) |
 
 ---
 
@@ -123,7 +126,7 @@ Copy `.env.example` to `.env` **only** if enabling optional Live AI Mode:
 
 ```bash
 npm run lint         # TypeScript check (tsc --noEmit)
-npm run lint:rules   # Firestore security rules lint
+npm run lint:schema  # Supabase SQL & RLS invariant tests
 npm test             # All unit, validation, API/WS, IndexedDB, and React UI tests
 npm run build        # Production Vite + PWA bundle
 npm run check        # Runs all four checks sequentially
@@ -150,8 +153,8 @@ npm run check        # Runs all four checks sequentially
 | **Gemini Live API (`gemini-3.8-live`)** | Real-time bidirectional voice & audio | API quota, latency, cellular signal drops, per-minute audio billing | Demo Mode deterministic workflow, Push-to-Talk, text/Manglish parser, local Web Speech dictation |
 | **Gemini Text Model (`gemini-4-hydrogen`)** | Unstructured Manglish parsing & Q&A | Network outage or rate limits (HTTP 429) | Deterministic TypeScript Manglish parser (`deterministicVoiceParser.ts`) & local grounded record search (`memoryEngine.ts`) |
 | **Browser Mic / AudioWorklet / Speech API** | 16kHz capture & foreground wake phrase | Permission denial, browser differences (Safari/iOS Web Speech limits) | Clear permission diagnostics, manual quick utterances, typed input, manual job confirmation form |
-| **Dexie / IndexedDB** | Local-first offline records & drafts | Browser private-mode eviction / storage quota | Optional cloud sync via Firebase Firestore + exportable state |
-| **Firebase Auth & Firestore** | Optional multi-device cloud sync | Requires auth setup & authorized domain | Full offline/local Demo Mode works without Firebase credentials |
+| **Dexie / IndexedDB** | Local-first offline records & drafts | Browser private-mode eviction / storage quota | Optional cloud sync via Supabase Postgres + local export/recovery |
+| **Supabase (Postgres + Auth + Realtime)** | Optional multi-device cloud backend | Requires Supabase project & auth config | Full offline/local Demo Mode works without Supabase credentials |
 
 ---
 
@@ -159,4 +162,4 @@ npm run check        # Runs all four checks sequentially
 
 - **Foreground-Only PWA Wake-Word**: Mobile browsers suspend `AudioWorklet` and microphone access when backgrounded or screen-locked. Wake-phrase listening operates strictly in the foreground and never uploads idle audio.
 - **Live AI Verification**: Without a user-supplied `GEMINI_API_KEY`, live calls against Google's Gemini Live endpoint cannot execute; Demo Mode and server fallback paths are verified via automated tests.
-- **Security**: `GEMINI_API_KEY` is never exposed to browser JS (`VITE_*`), `firestore.rules` enforces strict per-user isolation, allowlisted keys, server timestamps, and immutable audit logs, and all AI outputs are validated with Zod before use.
+- **Security**: `GEMINI_API_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are never exposed to browser JS (`VITE_*`), `supabase/migrations/001_kaamnote_schema.sql` enforces Postgres Row-Level Security, owner isolation, non-negative constraints, completed-job delete protection, and append-only `activity_logs`, and all AI outputs are validated with Zod before use.
