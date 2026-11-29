@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   auth,
@@ -12,6 +12,7 @@ import {
   loadActiveJobDraftFromIndexedDB,
   localDb,
   persistJobBundleToIndexedDBFirst,
+  resetLocalDatabaseForOwner,
   saveActiveJobDraftToIndexedDB,
   updateJobInIndexedDBFirst,
 } from '../lib/offlineDb';
@@ -44,17 +45,30 @@ import {
   UserProfile,
 } from '../services/database';
 import {
+  DEFAULT_OFFLINE_SYSTEM_STATUS,
+  fetchSystemStatus,
+} from '../services/kaamnoteService';
+import {
   calculateJobGrandTotal,
   calculateRecommendedFollowUpDate,
   calculateWarrantyExpiry,
   evaluateProactiveRules,
 } from '../engines/domainEngines';
+import { normalizeCustomerName } from '../lib/validation';
 import { useOnlineStatus } from '../hooks/usePWA';
+import { OperatingMode, SystemStatusInfo } from '../types/kaamnote';
 
 interface KaamnoteContextValue {
   firebaseUser: User | null;
   authReady: boolean;
+  authError: string | null;
+  operatingMode: OperatingMode;
+  systemStatus: SystemStatusInfo;
+  modeNotice: string;
+  requestModeSwitch: (nextMode: OperatingMode) => { ok: boolean; message: string };
+  refreshSystemStatus: () => Promise<SystemStatusInfo>;
   isDemoMode: boolean;
+  isHydrating: boolean;
   effectiveUid: string;
   isOnline: boolean;
   pendingSyncCount: number;
@@ -79,7 +93,10 @@ interface KaamnoteContextValue {
     jobDraft: Partial<ServiceJob>,
     createWarrantyFollowUp?: boolean
   ) => Promise<ServiceJob>;
-  updateJob: (jobId: string, patch: ServiceJobUpdatePatch) => Promise<void>;
+  updateJob: (
+    jobId: string,
+    patch: ServiceJobUpdatePatch & { explicitUnlockCompleted?: boolean }
+  ) => Promise<void>;
   deleteJob: (jobId: string) => Promise<void>;
   createCustomer: (
     cust: Omit<
@@ -91,10 +108,12 @@ interface KaamnoteContextValue {
   deleteCustomer: (customerId: string) => Promise<void>;
   resolveRecommendation: (rec: Recommendation) => Promise<void>;
   dismissRecommendation: (recId: string) => Promise<void>;
-  snoozeRecommendation: (recId: string) => Promise<void>;
+  snoozeRecommendation: (recId: string, days?: number) => Promise<void>;
   completeFollowUp: (followupId: string) => Promise<void>;
+  snoozeFollowUp: (followupId: string, days?: number) => Promise<void>;
   updateMemoryItem: (memoryId: string, patch: MemoryItemUpdatePatch) => Promise<void>;
   syncOfflineQueueNow: () => Promise<void>;
+  resetDemoData: () => Promise<void>;
   speakProactiveMessage: (text: string) => void;
   lastSpokenAlert: string | null;
 }
@@ -105,8 +124,16 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const isOnline = useOnlineStatus();
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [operatingMode, setOperatingMode] = useState<OperatingMode>('DEMO');
+  const [systemStatus, setSystemStatus] = useState<SystemStatusInfo>(DEFAULT_OFFLINE_SYSTEM_STATUS);
+  const [modeNotice, setModeNotice] = useState<string>(
+    DEFAULT_OFFLINE_SYSTEM_STATUS.diagnosticMessage
+  );
+  const [isHydrating, setIsHydrating] = useState(true);
+
   const effectiveUid = firebaseUser?.uid || 'demo_technician_kerala';
-  const isDemoMode = !firebaseUser;
+  const isDemoMode = operatingMode === 'DEMO';
 
   const seed = getKeralaSeedData(effectiveUid);
   const [profile, setProfile] = useState<UserProfile>(seed.profile);
@@ -123,6 +150,46 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSpokenAlert, setLastSpokenAlert] = useState<string | null>(null);
+
+  const hydratedRef = useRef(false);
+  const recommendationsRef = useRef(recommendations);
+  recommendationsRef.current = recommendations;
+
+  const refreshSystemStatus = useCallback(async (): Promise<SystemStatusInfo> => {
+    const status = await fetchSystemStatus();
+    setSystemStatus(status);
+    setModeNotice(status.diagnosticMessage);
+    if (!status.liveAiConfigured && operatingMode === 'LIVE_AI') {
+      setOperatingMode('DEMO');
+    }
+    return status;
+  }, [operatingMode]);
+
+  const requestModeSwitch = useCallback(
+    (nextMode: OperatingMode): { ok: boolean; message: string } => {
+      if (nextMode === 'DEMO') {
+        setOperatingMode('DEMO');
+        const msg = systemStatus.liveAiConfigured
+          ? 'Switched to Demo Mode (deterministic local simulation).'
+          : systemStatus.diagnosticMessage;
+        setModeNotice(msg);
+        return { ok: true, message: msg };
+      }
+
+      if (!systemStatus.liveAiConfigured) {
+        const msg = 'Live AI credentials not configured — running in Demo Mode';
+        setOperatingMode('DEMO');
+        setModeNotice(msg);
+        return { ok: false, message: msg };
+      }
+
+      setOperatingMode('LIVE_AI');
+      const msg = `Live AI Mode active (${systemStatus.geminiLiveModel}).`;
+      setModeNotice(msg);
+      return { ok: true, message: msg };
+    },
+    [systemStatus]
+  );
 
   const speakProactiveMessage = useCallback(
     (text: string) => {
@@ -143,19 +210,22 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [profile.quietMode]
   );
 
-  // Test connection on boot & initialize Auth listener
+  // Check server operating mode status & Firebase Auth listener on boot
   useEffect(() => {
+    refreshSystemStatus();
     testFirestoreConnection();
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
     });
     return () => unsub();
-  }, []);
+  }, [refreshSystemStatus]);
 
-  // Load or seed Dexie IndexedDB for offline resilience & draft persistence across refreshes
+  // Load or seed Dexie IndexedDB for offline resilience & draft persistence across reloads
   useEffect(() => {
+    let active = true;
     async function hydrateLocalDb() {
+      setIsHydrating(true);
       try {
         const localJobs = await localDb.jobs.where('ownerId').equals(effectiveUid).toArray();
         const localCustomers = await localDb.customers
@@ -163,6 +233,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           .equals(effectiveUid)
           .toArray();
         const queueCount = await localDb.syncQueue.count();
+        if (!active) return;
         setPendingSyncCount(queueCount);
 
         if (localCustomers.length === 0 && localJobs.length === 0) {
@@ -173,6 +244,13 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           await localDb.recommendations.bulkPut(initialSeed.recommendations);
           await localDb.memories.bulkPut(initialSeed.memories);
           await localDb.activity.bulkPut(initialSeed.activity);
+          if (!active) return;
+          setCustomers(initialSeed.customers);
+          setJobs(initialSeed.jobs);
+          setFollowups(initialSeed.followups);
+          setRecommendations(initialSeed.recommendations);
+          setMemories(initialSeed.memories);
+          setActivity(initialSeed.activity);
         } else {
           setCustomers(localCustomers);
           setJobs(localJobs);
@@ -189,8 +267,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (localAct.length > 0) setActivity(localAct);
         }
 
-        // Recover active draft from Dexie IndexedDB first, falling back to localStorage
         const dexieDraft = await loadActiveJobDraftFromIndexedDB(effectiveUid);
+        if (!active) return;
         if (dexieDraft) {
           setActiveJobDraft(dexieDraft);
         } else {
@@ -208,13 +286,22 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       } catch (e) {
         console.error('IndexedDB hydration error:', e);
+      } finally {
+        if (active) {
+          hydratedRef.current = true;
+          setIsHydrating(false);
+        }
       }
     }
     hydrateLocalDb();
+    return () => {
+      active = false;
+    };
   }, [effectiveUid]);
 
-  // Persist activeJobDraft automatically to Dexie IndexedDB & localStorage so refresh never loses unsaved speech extraction
+  // Persist activeJobDraft automatically to Dexie IndexedDB & localStorage
   useEffect(() => {
+    if (!hydratedRef.current) return;
     saveActiveJobDraftToIndexedDB(effectiveUid, activeJobDraft).catch(() => {});
     if (activeJobDraft) {
       localStorage.setItem(`kaamnote_active_draft_${effectiveUid}`, JSON.stringify(activeJobDraft));
@@ -223,7 +310,23 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [activeJobDraft, effectiveUid]);
 
-  // Attach real Firestore listeners via src/services/database.ts when authenticated with Firebase
+  // Event-driven deterministic proactive check whenever workspace jobs/followups/queue change
+  useEffect(() => {
+    if (!hydratedRef.current || isHydrating) return;
+    const generated = evaluateProactiveRules({
+      ownerId: effectiveUid,
+      allJobs: jobs,
+      followUps: followups,
+      existingRecommendations: recommendationsRef.current,
+      unsyncedDraftCount: pendingSyncCount,
+    });
+    if (generated.length > 0) {
+      setRecommendations((prev) => [...generated, ...prev]);
+      localDb.recommendations.bulkPut(generated).catch(() => {});
+    }
+  }, [jobs, followups, pendingSyncCount, effectiveUid, isHydrating]);
+
+  // Attach real Firestore listeners when authenticated with Firebase
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     const uid = firebaseUser.uid;
@@ -246,7 +349,6 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       },
       onCustomers: async (list) => {
         if (list.length > 0) {
-          // Preserve any local PENDING_SYNC records that haven't flushed yet
           const pendingLocal = await localDb.customers
             .where('syncState')
             .equals('PENDING_SYNC')
@@ -304,7 +406,6 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsub();
   }, [authReady, firebaseUser]);
 
-  // Proactive customer selection trigger
   const setActiveCustomer = useCallback(
     (cust: Customer | null) => {
       setActiveCustomerState(cust);
@@ -334,10 +435,20 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const loginWithGoogle = async () => {
-    await signInWithGoogle();
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Google Sign-In unavailable in this environment. Continuing safely in Demo Mode.';
+      setAuthError(msg);
+    }
   };
 
   const logout = async () => {
+    setAuthError(null);
     await signOutUser();
   };
 
@@ -355,28 +466,41 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'id' | 'ownerId' | 'totalJobs' | 'lastVisitDate' | 'verificationState' | 'syncState'
     >
   ): Promise<Customer> => {
+    const nowIso = new Date().toISOString();
     const id = `cust_${Date.now()}`;
     const newCust: Customer = {
       id,
       ownerId: effectiveUid,
       name: custInput.name.trim().slice(0, 120),
+      normalizedName: normalizeCustomerName(custInput.name),
       phone: custInput.phone.trim().slice(0, 40),
       area: custInput.area.trim().slice(0, 120),
       address: custInput.address.trim().slice(0, 300),
       equipmentSummary: custInput.equipmentSummary.trim().slice(0, 300),
       notes: custInput.notes.trim().slice(0, 600),
       totalJobs: 0,
-      lastVisitDate: new Date().toISOString().split('T')[0],
+      lastVisitDate: nowIso.split('T')[0],
       verificationState: 'CONFIRMED',
       syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    // 1. Write to Dexie IndexedDB FIRST
     await localDb.customers.put(newCust);
     setCustomers((prev) => [newCust, ...prev]);
 
-    // 2. Sync to Firestore if online, otherwise enqueue in Dexie syncQueue
     if (isOnline) {
+      try {
+        const headers = await getAuthTokenHeader();
+        await fetch('/api/customers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(newCust),
+        });
+      } catch {
+        // Optional server cache
+      }
+
       if (firebaseUser) {
         try {
           await createCustomerTransaction(firebaseUser.uid, newCust);
@@ -410,27 +534,31 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const updateCustomer = async (customerId: string, patch: CustomerUpdatePatch) => {
     const existing = await localDb.customers.get(customerId);
+    const updatedAt = new Date().toISOString();
+    const normalizedPatch: CustomerUpdatePatch & { normalizedName?: string; updatedAt: string } = {
+      ...patch,
+      ...(patch.name ? { normalizedName: normalizeCustomerName(patch.name) } : {}),
+      updatedAt,
+    };
     const updatedCust: Customer | null = existing
       ? {
           ...existing,
-          ...patch,
+          ...normalizedPatch,
           syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
         }
       : null;
 
-    // 1. Save to Dexie IndexedDB FIRST
     if (updatedCust) {
       await localDb.customers.put(updatedCust);
     }
     setCustomers((prev) =>
       prev.map((c) =>
         c.id === customerId
-          ? { ...c, ...patch, syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC' }
+          ? { ...c, ...normalizedPatch, syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC' }
           : c
       )
     );
 
-    // 2. Sync to Firestore if online, else enqueue
     if (isOnline && firebaseUser) {
       try {
         await updateCustomerTransaction(firebaseUser.uid, customerId, patch);
@@ -476,8 +604,13 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const todayDate = nowIso.split('T')[0];
     const id = (jobDraft.id || `job_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
 
+    const computedPartsTotal =
+      jobDraft.parts && jobDraft.parts.length > 0
+        ? jobDraft.parts.reduce((acc, p) => acc + p.quantity * p.unitPrice, 0)
+        : Number(jobDraft.partsTotal) || 0;
+
     const totals = calculateJobGrandTotal({
-      partsTotal: Number(jobDraft.partsTotal) || 0,
+      partsTotal: computedPartsTotal,
       labourCharge: Number(jobDraft.labourCharge) || 0,
       otherCharges: Number(jobDraft.otherCharges) || 0,
       discount: Number(jobDraft.discount) || 0,
@@ -486,32 +619,60 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const warrantyDays = Math.max(0, Number(jobDraft.warrantyDays) || 0);
     const warrantyExpiresAt = calculateWarrantyExpiry(nowIso, warrantyDays);
 
+    let resolvedCustomer = customers.find((c) => c.id === jobDraft.customerId) || null;
+    let resolvedCustomerId = jobDraft.customerId || activeCustomer?.id || '';
+
+    // Create a genuine Customer record if the user chose "+ Create New Customer"
+    if (!resolvedCustomer && (jobDraft.customerName || '').trim().length > 0) {
+      const matchedByName = customers.find(
+        (c) =>
+          normalizeCustomerName(c.name) === normalizeCustomerName(jobDraft.customerName || '') &&
+          c.area.toLowerCase().includes((jobDraft.customerArea || '').toLowerCase())
+      );
+      if (matchedByName) {
+        resolvedCustomer = matchedByName;
+        resolvedCustomerId = matchedByName.id;
+      } else {
+        const createdCust = await createCustomer({
+          name: jobDraft.customerName || 'Walk-in Customer',
+          phone: '',
+          area: jobDraft.customerArea || 'Kochi, Kerala',
+          address: jobDraft.customerArea || 'Kochi, Kerala',
+          equipmentSummary: jobDraft.equipment || 'Appliance',
+          notes: 'Created during service job confirmation',
+        });
+        resolvedCustomer = createdCust;
+        resolvedCustomerId = createdCust.id;
+      }
+    }
+
+    const status = jobDraft.status || 'COMPLETED';
     const confirmedJob: ServiceJob = {
       id,
       ownerId: effectiveUid,
-      customerId: (jobDraft.customerId || activeCustomer?.id || `cust_${Date.now()}`).slice(0, 128),
+      customerId: resolvedCustomerId || `cust_${Date.now()}`,
       customerName: (
         jobDraft.customerName ||
+        resolvedCustomer?.name ||
         activeCustomer?.name ||
         'Walk-in Customer'
       ).slice(0, 120),
       customerArea: (
         jobDraft.customerArea ||
+        resolvedCustomer?.area ||
         activeCustomer?.area ||
         'Kochi, Kerala'
       ).slice(0, 120),
       equipment: (
         jobDraft.equipment ||
+        resolvedCustomer?.equipmentSummary ||
         activeCustomer?.equipmentSummary ||
-        'Split AC Unit'
+        'Service Equipment'
       ).slice(0, 160),
-      complaint: (jobDraft.complaint || 'Not cooling').slice(0, 500),
-      diagnosis: (jobDraft.diagnosis || 'General inspection').slice(0, 500),
-      repairDetails: (
-        jobDraft.repairDetails ||
-        jobDraft.diagnosis ||
-        'Service completed'
-      ).slice(0, 800),
+      complaint: (jobDraft.complaint || '').slice(0, 500),
+      diagnosis: (jobDraft.diagnosis || '').slice(0, 500),
+      repairDetails: (jobDraft.repairDetails || jobDraft.diagnosis || '').slice(0, 800),
+      parts: jobDraft.parts,
       partsSummary: (
         jobDraft.partsSummary ||
         (totals.partsTotal > 0 ? `Parts (₹${totals.partsTotal})` : 'No parts replaced')
@@ -519,12 +680,22 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ...totals,
       warrantyDays,
       warrantyExpiresAt,
-      status: jobDraft.status || 'COMPLETED',
+      status,
       verificationState: 'CONFIRMED',
+      confirmationStatus: 'CONFIRMED',
+      sourceTranscript: jobDraft.sourceTranscript,
+      sourceLanguage: jobDraft.sourceLanguage,
+      extractionConfidence: jobDraft.extractionConfidence ?? null,
       sourceReference: (
-        jobDraft.sourceReference || 'Technician Confirmed Voice Record'
+        jobDraft.sourceReference ||
+        (operatingMode === 'LIVE_AI'
+          ? 'Live AI Assisted + Technician Confirmed'
+          : 'Demo Voice / Manual + Technician Confirmed')
       ).slice(0, 200),
       syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
+      createdAt: jobDraft.createdAt || nowIso,
+      updatedAt: nowIso,
+      completedAt: status === 'COMPLETED' ? nowIso : jobDraft.completedAt,
     };
 
     const newMemory: MemoryItem = {
@@ -533,11 +704,13 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       category: 'EPISODIC',
       customerId: confirmedJob.customerId,
       jobId: confirmedJob.id,
-      title: `${confirmedJob.customerName} — ${confirmedJob.diagnosis.slice(0, 60)}`,
-      content: `${confirmedJob.equipment}: ${confirmedJob.diagnosis}. ${confirmedJob.repairDetails}. Parts ₹${confirmedJob.partsTotal}, Labour ₹${confirmedJob.labourCharge}, Total ₹${confirmedJob.grandTotal}. Warranty: ${confirmedJob.warrantyDays} days.`,
+      title: `${confirmedJob.customerName} — ${(confirmedJob.diagnosis || confirmedJob.complaint).slice(0, 60)}`,
+      content: `${confirmedJob.equipment}: ${confirmedJob.diagnosis || confirmedJob.complaint}. ${confirmedJob.repairDetails}. Parts ₹${confirmedJob.partsTotal}, Labour ₹${confirmedJob.labourCharge}, Total ₹${confirmedJob.grandTotal}. Warranty: ${confirmedJob.warrantyDays} days.`,
       source: `Confirmed Job ${confirmedJob.id}`,
       verificationState: 'CONFIRMED',
       confidence: 1.0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     const newActivity: ActivityLog = {
@@ -548,10 +721,12 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       autonomyLevel: 3,
       approvedByUser: true,
       referenceId: confirmedJob.id,
+      createdAt: nowIso,
     };
 
     let createdFollowUp: FollowUp | null = null;
     if (createWarrantyFollowUp && warrantyDays > 0) {
+      const due = calculateRecommendedFollowUpDate(nowIso, warrantyDays);
       createdFollowUp = {
         id: `fu_${confirmedJob.id}`,
         ownerId: effectiveUid,
@@ -559,21 +734,28 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         customerName: confirmedJob.customerName,
         jobId: confirmedJob.id,
         equipment: confirmedJob.equipment,
-        reason: `${warrantyDays}-day warranty check for: ${confirmedJob.diagnosis}`.slice(0, 400),
-        dueDate: calculateRecommendedFollowUpDate(nowIso, warrantyDays),
+        title: `${warrantyDays}-Day Warranty Check`,
+        description: `Proactive follow-up for ${confirmedJob.diagnosis || confirmedJob.complaint}.`,
+        reason: `${warrantyDays}-day warranty check for: ${confirmedJob.diagnosis || confirmedJob.complaint}`.slice(0, 400),
+        dueDate: due,
         status: 'PENDING',
+        source: `Job ${confirmedJob.id}`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
     }
 
-    const cust = customers.find((c) => c.id === confirmedJob.customerId) || null;
+    const cust = resolvedCustomer || customers.find((c) => c.id === confirmedJob.customerId) || null;
     const custHistory = jobs.filter(
       (j) => j.customerId === confirmedJob.customerId && j.id !== confirmedJob.id
     );
+    const nextFollowUps = createdFollowUp ? [createdFollowUp, ...followups] : followups;
     const newRecs = evaluateProactiveRules({
       ownerId: effectiveUid,
       job: confirmedJob,
       customer: cust,
       customerHistoryJobs: custHistory,
+      followUps: nextFollowUps,
       existingRecommendations: recommendations,
       nowIso,
     });
@@ -586,10 +768,11 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         totalJobs: isExistingJobUpdate ? cust.totalJobs : cust.totalJobs + 1,
         lastVisitDate: todayDate,
         syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
+        updatedAt: nowIso,
       };
     }
 
-    // 1. ALWAYS save job bundle to Dexie IndexedDB FIRST (local-first transaction)
+    // 1. Save to Dexie IndexedDB FIRST
     const queueCount = await persistJobBundleToIndexedDBFirst({
       job: confirmedJob,
       memory: newMemory,
@@ -601,7 +784,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
     setPendingSyncCount(queueCount);
 
-    // 2. Update React UI state immediately from local-first write
+    // 2. Update React UI state
     setJobs((prev) => {
       const idx = prev.findIndex((j) => j.id === confirmedJob.id);
       if (idx >= 0) {
@@ -626,17 +809,17 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setCustomers((prev) => prev.map((c) => (c.id === updatedCust!.id ? updatedCust! : c)));
     }
 
-    // 3. If online, sync to backend API and Firestore transactionally; on failure, fall back to Dexie syncQueue
+    // 3. Sync to backend & Firestore when online
     if (isOnline) {
       try {
         const headers = await getAuthTokenHeader();
         await fetch('/api/jobs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify(confirmedJob),
+          body: JSON.stringify({ ...confirmedJob, explicitConfirm: true }),
         });
       } catch {
-        // Non-fatal if Express API is unreachable; Firestore / Dexie queue handles persistence
+        // Local persistence already succeeded
       }
 
       if (firebaseUser) {
@@ -650,7 +833,6 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             updatedCustomer: updatedCust,
           });
         } catch {
-          // Mark as PENDING_SYNC in Dexie IndexedDB and enqueue for automatic retry when online stabilizes
           const pendingJob: ServiceJob = { ...confirmedJob, syncState: 'PENDING_SYNC' };
           await localDb.jobs.put(pendingJob);
           setJobs((prev) => prev.map((j) => (j.id === pendingJob.id ? pendingJob : j)));
@@ -677,8 +859,10 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return confirmedJob;
   };
 
-  const updateJob = async (jobId: string, patch: ServiceJobUpdatePatch) => {
-    // Recalculate grandTotal deterministically if any financial field changed
+  const updateJob = async (
+    jobId: string,
+    patch: ServiceJobUpdatePatch & { explicitUnlockCompleted?: boolean }
+  ) => {
     const currentJob = jobs.find((j) => j.id === jobId) || (await localDb.jobs.get(jobId));
     let computedPatch: Partial<ServiceJob> = { ...patch };
 
@@ -698,7 +882,10 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       computedPatch = { ...computedPatch, ...totals };
     }
 
-    // 1. Save job update to Dexie IndexedDB FIRST
+    if (patch.status === 'COMPLETED' && !currentJob?.completedAt) {
+      computedPatch.completedAt = new Date().toISOString();
+    }
+
     const { updatedJob, pendingSyncCount: newQueueCount } = await updateJobInIndexedDBFirst(
       jobId,
       effectiveUid,
@@ -713,14 +900,13 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, ...computedPatch } : j)));
     }
 
-    // 2. Sync to backend & Firestore when online; on network failure, enqueue in Dexie syncQueue
     if (isOnline && updatedJob) {
       try {
         const headers = await getAuthTokenHeader();
         await fetch(`/api/jobs/${jobId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify(computedPatch),
+          body: JSON.stringify({ ...computedPatch, explicitUnlockCompleted: patch.explicitUnlockCompleted }),
         });
       } catch {
         // Ignore API error
@@ -764,12 +950,18 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const resolveRecommendation = async (rec: Recommendation) => {
-    const updated: Recommendation = { ...rec, state: 'APPROVED' };
-    // 1. Update recommendation in Dexie IndexedDB FIRST
+    const nowIso = new Date().toISOString();
+    const updated: Recommendation = {
+      ...rec,
+      state: 'RESOLVED',
+      resolvedAt: nowIso,
+      updatedAt: nowIso,
+    };
     await localDb.recommendations.put(updated);
     setRecommendations((prev) => prev.map((r) => (r.id === rec.id ? updated : r)));
 
     let patchedJob: ServiceJob | null = null;
+
     if (rec.triggerEvent === 'MISSING_REQUIRED_FIELD' && rec.jobId) {
       const targetJob = jobs.find((j) => j.id === rec.jobId);
       if (targetJob && targetJob.labourCharge === 0) {
@@ -784,8 +976,8 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...totals,
           verificationState: 'CONFIRMED',
           syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
+          updatedAt: nowIso,
         };
-        // Save updated job to Dexie IndexedDB FIRST
         await localDb.jobs.put(patchedJob);
         setJobs((prev) => prev.map((j) => (j.id === patchedJob!.id ? patchedJob! : j)));
 
@@ -799,16 +991,57 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           });
         }
       }
+    } else if (
+      (rec.triggerEvent === 'JOB_COMPLETED_WARRANTY' || rec.triggerEvent === 'WARRANTY_EXPIRING_SOON') &&
+      rec.jobId
+    ) {
+      const targetJob = jobs.find((j) => j.id === rec.jobId);
+      const existsFu = followups.some((f) => f.jobId === rec.jobId && f.status !== 'DISMISSED');
+      if (targetJob && !existsFu) {
+        const due = calculateRecommendedFollowUpDate(nowIso, Math.max(7, targetJob.warrantyDays || 14));
+        const newFu: FollowUp = {
+          id: `fu_${targetJob.id}`,
+          ownerId: effectiveUid,
+          customerId: targetJob.customerId,
+          customerName: targetJob.customerName,
+          jobId: targetJob.id,
+          equipment: targetJob.equipment,
+          title: 'Proactive Warranty Inspection',
+          reason: `Scheduled from recommendation: ${rec.title}`,
+          dueDate: due,
+          status: 'PENDING',
+          source: rec.id,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        await localDb.followups.put(newFu);
+        setFollowups((prev) => [newFu, ...prev]);
+      }
+    } else if (
+      (rec.triggerEvent === 'FOLLOWUP_OVERDUE' || rec.triggerEvent === 'WARRANTY_FOLLOWUP_DUE') &&
+      rec.jobId
+    ) {
+      const matchingFu = followups.find(
+        (f) => f.jobId === rec.jobId && f.status !== 'COMPLETED' && f.status !== 'DISMISSED'
+      );
+      if (matchingFu) {
+        const completedFu: FollowUp = { ...matchingFu, status: 'COMPLETED', updatedAt: nowIso };
+        await localDb.followups.put(completedFu);
+        setFollowups((prev) => prev.map((f) => (f.id === completedFu.id ? completedFu : f)));
+      }
+    } else if (rec.triggerEvent === 'UNSYNCED_DRAFTS_PENDING' && isOnline) {
+      await syncOfflineQueueNow();
     }
 
     const logItem: ActivityLog = {
       id: `act_rec_${Date.now()}`,
       ownerId: effectiveUid,
-      actionType: 'RECOMMENDATION_APPROVED',
-      summary: `Approved recommendation: "${rec.title}" (${rec.suggestedAction}).`,
+      actionType: 'RECOMMENDATION_RESOLVED',
+      summary: `Resolved recommendation: "${rec.title}" (${rec.suggestedAction}).`,
       autonomyLevel: 3,
       approvedByUser: true,
       referenceId: rec.id,
+      createdAt: nowIso,
     };
     await localDb.activity.put(logItem);
     setActivity((prev) => [logItem, ...prev]);
@@ -855,14 +1088,30 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const dismissRecommendation = async (recId: string) => {
+    const nowIso = new Date().toISOString();
     const existing = await localDb.recommendations.get(recId);
-    const updated = existing ? { ...existing, state: 'DISMISSED' as const } : null;
+    const updated = existing
+      ? { ...existing, state: 'DISMISSED' as const, updatedAt: nowIso }
+      : null;
     if (updated) {
       await localDb.recommendations.put(updated);
     }
     setRecommendations((prev) =>
-      prev.map((r) => (r.id === recId ? { ...r, state: 'DISMISSED' } : r))
+      prev.map((r) => (r.id === recId ? { ...r, state: 'DISMISSED', updatedAt: nowIso } : r))
     );
+
+    const logItem: ActivityLog = {
+      id: `act_dismiss_${Date.now()}`,
+      ownerId: effectiveUid,
+      actionType: 'RECOMMENDATION_DISMISSED',
+      summary: `Dismissed recommendation "${existing?.title || recId}".`,
+      autonomyLevel: 2,
+      approvedByUser: true,
+      referenceId: recId,
+      createdAt: nowIso,
+    };
+    await localDb.activity.put(logItem);
+    setActivity((prev) => [logItem, ...prev]);
 
     if (isOnline) {
       try {
@@ -891,20 +1140,38 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  const snoozeRecommendation = async (recId: string) => {
+  const snoozeRecommendation = async (recId: string, days = 1) => {
+    const nowIso = new Date().toISOString();
+    const cooldownUntil = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
     const existing = await localDb.recommendations.get(recId);
-    const updated = existing ? { ...existing, state: 'SNOOZED' as const } : null;
+    const updated = existing
+      ? { ...existing, state: 'SNOOZED' as const, cooldownUntil, updatedAt: nowIso }
+      : null;
     if (updated) {
       await localDb.recommendations.put(updated);
     }
     setRecommendations((prev) =>
-      prev.map((r) => (r.id === recId ? { ...r, state: 'SNOOZED' } : r))
+      prev.map((r) =>
+        r.id === recId ? { ...r, state: 'SNOOZED', cooldownUntil, updatedAt: nowIso } : r
+      )
     );
-    if (firebaseUser && isOnline) {
-      await updateRecommendationTransaction(firebaseUser.uid, recId, {
-        state: 'SNOOZED',
-      });
-    } else if (!isOnline && updated) {
+    if (isOnline) {
+      try {
+        const headers = await getAuthTokenHeader();
+        await fetch(`/api/recommendations/${recId}/snooze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({ days }),
+        });
+      } catch {
+        // Ignore
+      }
+      if (firebaseUser) {
+        await updateRecommendationTransaction(firebaseUser.uid, recId, {
+          state: 'SNOOZED',
+        });
+      }
+    } else if (updated) {
       const count = await enqueueOfflineSyncMutation({
         ownerId: effectiveUid,
         collection: 'recommendations',
@@ -917,19 +1184,100 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const completeFollowUp = async (followupId: string) => {
+    const nowIso = new Date().toISOString();
     const existing = await localDb.followups.get(followupId);
-    const updated = existing ? { ...existing, status: 'COMPLETED' as const } : null;
+    const updated = existing
+      ? { ...existing, status: 'COMPLETED' as const, updatedAt: nowIso }
+      : null;
     if (updated) {
       await localDb.followups.put(updated);
     }
     setFollowups((prev) =>
-      prev.map((f) => (f.id === followupId ? { ...f, status: 'COMPLETED' } : f))
+      prev.map((f) => (f.id === followupId ? { ...f, status: 'COMPLETED', updatedAt: nowIso } : f))
     );
-    if (firebaseUser && isOnline) {
-      await updateFollowUpTransaction(firebaseUser.uid, followupId, {
-        status: 'COMPLETED',
+
+    const logItem: ActivityLog = {
+      id: `act_fu_${Date.now()}`,
+      ownerId: effectiveUid,
+      actionType: 'FOLLOWUP_COMPLETED',
+      summary: `Completed follow-up for ${existing?.customerName || followupId}.`,
+      autonomyLevel: 3,
+      approvedByUser: true,
+      referenceId: followupId,
+      createdAt: nowIso,
+    };
+    await localDb.activity.put(logItem);
+    setActivity((prev) => [logItem, ...prev]);
+
+    if (isOnline) {
+      try {
+        const headers = await getAuthTokenHeader();
+        await fetch(`/api/followups/${followupId}/complete`, {
+          method: 'POST',
+          headers,
+        });
+      } catch {
+        // Ignore
+      }
+      if (firebaseUser) {
+        await updateFollowUpTransaction(firebaseUser.uid, followupId, {
+          status: 'COMPLETED',
+        });
+      }
+    } else if (updated) {
+      const count = await enqueueOfflineSyncMutation({
+        ownerId: effectiveUid,
+        collection: 'followups',
+        recordId: followupId,
+        operation: 'UPDATE',
+        payload: updated,
       });
-    } else if (!isOnline && updated) {
+      setPendingSyncCount(count);
+    }
+  };
+
+  const snoozeFollowUp = async (followupId: string, days = 3) => {
+    const nowIso = new Date().toISOString();
+    const nextDue = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const existing = await localDb.followups.get(followupId);
+    const updated = existing
+      ? {
+          ...existing,
+          status: 'SNOOZED' as const,
+          dueDate: nextDue,
+          snoozedUntil: nextDue,
+          updatedAt: nowIso,
+        }
+      : null;
+    if (updated) {
+      await localDb.followups.put(updated);
+    }
+    setFollowups((prev) =>
+      prev.map((f) =>
+        f.id === followupId
+          ? { ...f, status: 'SNOOZED', dueDate: nextDue, snoozedUntil: nextDue, updatedAt: nowIso }
+          : f
+      )
+    );
+
+    if (isOnline) {
+      try {
+        const headers = await getAuthTokenHeader();
+        await fetch(`/api/followups/${followupId}/snooze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({ days }),
+        });
+      } catch {
+        // Ignore
+      }
+      if (firebaseUser) {
+        await updateFollowUpTransaction(firebaseUser.uid, followupId, {
+          status: 'PENDING',
+          dueDate: nextDue,
+        });
+      }
+    } else if (updated) {
       const count = await enqueueOfflineSyncMutation({
         ownerId: effectiveUid,
         collection: 'followups',
@@ -942,12 +1290,15 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateMemoryItem = async (memoryId: string, patch: MemoryItemUpdatePatch) => {
+    const nowIso = new Date().toISOString();
     const existing = await localDb.memories.get(memoryId);
-    const updated = existing ? { ...existing, ...patch } : null;
+    const updated = existing ? { ...existing, ...patch, updatedAt: nowIso } : null;
     if (updated) {
       await localDb.memories.put(updated);
     }
-    setMemories((prev) => prev.map((m) => (m.id === memoryId ? { ...m, ...patch } : m)));
+    setMemories((prev) =>
+      prev.map((m) => (m.id === memoryId ? { ...m, ...patch, updatedAt: nowIso } : m))
+    );
     if (firebaseUser && isOnline) {
       await updateMemoryItemTransaction(firebaseUser.uid, memoryId, patch);
     } else if (!isOnline && updated) {
@@ -980,7 +1331,6 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 await deleteJobTransaction(firebaseUser.uid, item.recordId);
               }
             } else {
-              // Payload can be either a full AtomicJobSavePayload bundle or a single ServiceJob
               const rawPayload = item.payload as AtomicJobSavePayload & ServiceJob;
               const jobRecord: ServiceJob = rawPayload.job ? rawPayload.job : rawPayload;
               const syncedJob: ServiceJob = { ...jobRecord, syncState: 'SYNCED' };
@@ -996,7 +1346,7 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   body: JSON.stringify(syncedJob),
                 });
               } catch {
-                // Continue with Firestore sync
+                // Continue
               }
 
               if (firebaseUser) {
@@ -1030,14 +1380,14 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               await updateFollowUpTransaction(firebaseUser.uid, fu.id, {
                 reason: fu.reason,
                 dueDate: fu.dueDate,
-                status: fu.status,
+                status: fu.status === 'SNOOZED' ? 'PENDING' : fu.status,
               });
             }
           } else if (item.collection === 'recommendations') {
             const rec = item.payload as Recommendation;
             if (firebaseUser) {
               await updateRecommendationTransaction(firebaseUser.uid, rec.id, {
-                state: rec.state,
+                state: rec.state === 'RESOLVED' ? 'APPROVED' : rec.state,
                 priority: rec.priority,
                 explanation: rec.explanation,
                 suggestedAction: rec.suggestedAction,
@@ -1069,7 +1419,32 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [isOnline, isSyncing, firebaseUser]);
 
-  // Auto-sync immediately when coming back online or when pendingSyncCount > 0 while online
+  const resetDemoData = useCallback(async () => {
+    const freshSeed = await resetLocalDatabaseForOwner(effectiveUid);
+    localStorage.removeItem(`kaamnote_active_draft_${effectiveUid}`);
+    setProfile(freshSeed.profile);
+    setCustomers(freshSeed.customers);
+    setJobs(freshSeed.jobs);
+    setFollowups(freshSeed.followups);
+    setRecommendations(freshSeed.recommendations);
+    setMemories(freshSeed.memories);
+    setActivity(freshSeed.activity);
+    setActiveCustomerState(null);
+    setCandidateCustomers([]);
+    setActiveJobDraft(null);
+    setPendingSyncCount(0);
+    setLastSpokenAlert(null);
+
+    if (isOnline) {
+      try {
+        const headers = await getAuthTokenHeader();
+        await fetch('/api/demo/reset', { method: 'POST', headers });
+      } catch {
+        // Optional server store reset
+      }
+    }
+  }, [effectiveUid, isOnline]);
+
   useEffect(() => {
     if (isOnline && pendingSyncCount > 0) {
       syncOfflineQueueNow();
@@ -1089,7 +1464,14 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       value={{
         firebaseUser,
         authReady,
+        authError,
+        operatingMode,
+        systemStatus,
+        modeNotice,
+        requestModeSwitch,
+        refreshSystemStatus,
         isDemoMode,
+        isHydrating,
         effectiveUid,
         isOnline,
         pendingSyncCount,
@@ -1120,8 +1502,10 @@ export const KaamnoteProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         dismissRecommendation,
         snoozeRecommendation,
         completeFollowUp,
+        snoozeFollowUp,
         updateMemoryItem,
         syncOfflineQueueNow,
+        resetDemoData,
         speakProactiveMessage,
         lastSpokenAlert,
       }}

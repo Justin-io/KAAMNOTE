@@ -7,6 +7,7 @@ import {
   Recommendation,
   ServiceJob,
 } from '../types/kaamnote';
+import { getKeralaSeedData } from './seedData';
 
 export type SyncCollectionName =
   | 'customers'
@@ -74,11 +75,6 @@ class KaamnoteLocalDatabase extends Dexie {
 
 export const localDb = new KaamnoteLocalDatabase();
 
-/**
- * Enqueues or updates an offline sync mutation in Dexie IndexedDB.
- * Uses a deterministic ID (`sync_${collection}_${recordId}`) so rapid offline
- * edits to the same job or customer coalesce cleanly into the latest state.
- */
 export async function enqueueOfflineSyncMutation(params: {
   ownerId: string;
   collection: SyncCollectionName;
@@ -110,11 +106,6 @@ export async function enqueueOfflineSyncMutation(params: {
   return localDb.syncQueue.count();
 }
 
-/**
- * Local-First Job Save: Always writes the job (and optional companion records)
- * to Dexie IndexedDB inside a single local transaction first before any network
- * or Firestore sync is attempted.
- */
 export async function persistJobBundleToIndexedDBFirst(params: {
   job: ServiceJob;
   memory?: MemoryItem;
@@ -175,10 +166,6 @@ export async function persistJobBundleToIndexedDBFirst(params: {
   return localDb.syncQueue.count();
 }
 
-/**
- * Local-First Job Update: Updates the job in Dexie IndexedDB first, marks its
- * `syncState` appropriately, and enqueues an UPDATE mutation if offline.
- */
 export async function updateJobInIndexedDBFirst(
   jobId: string,
   ownerId: string,
@@ -197,6 +184,7 @@ export async function updateJobInIndexedDBFirst(
       id: existing.id,
       ownerId: existing.ownerId || ownerId,
       syncState: isOnline ? 'SYNCED' : 'PENDING_SYNC',
+      updatedAt: new Date().toISOString(),
     };
 
     await localDb.jobs.put(updatedJob);
@@ -216,10 +204,6 @@ export async function updateJobInIndexedDBFirst(
   return { updatedJob, pendingSyncCount };
 }
 
-/**
- * Saves the active in-progress voice/manual job draft to Dexie IndexedDB (`drafts` table)
- * so mid-repair refreshes or offline closures never lose technician work.
- */
 export async function saveActiveJobDraftToIndexedDB(
   ownerId: string,
   draft: Partial<ServiceJob> | null
@@ -243,4 +227,42 @@ export async function loadActiveJobDraftFromIndexedDB(
   const draftKey = `active_draft_${ownerId}`;
   const record = await localDb.drafts.get(draftKey);
   return record?.draft || null;
+}
+
+/**
+ * Resets local IndexedDB records for the active owner back to clean Kerala seed data.
+ */
+export async function resetLocalDatabaseForOwner(ownerId: string) {
+  const freshSeed = getKeralaSeedData(ownerId);
+  await localDb.transaction(
+    'rw',
+    [
+      localDb.customers,
+      localDb.jobs,
+      localDb.followups,
+      localDb.recommendations,
+      localDb.memories,
+      localDb.activity,
+      localDb.syncQueue,
+      localDb.drafts,
+    ],
+    async () => {
+      await localDb.customers.where('ownerId').equals(ownerId).delete();
+      await localDb.jobs.where('ownerId').equals(ownerId).delete();
+      await localDb.followups.where('ownerId').equals(ownerId).delete();
+      await localDb.recommendations.where('ownerId').equals(ownerId).delete();
+      await localDb.memories.where('ownerId').equals(ownerId).delete();
+      await localDb.activity.where('ownerId').equals(ownerId).delete();
+      await localDb.syncQueue.where('ownerId').equals(ownerId).delete();
+      await localDb.drafts.where('ownerId').equals(ownerId).delete();
+
+      await localDb.customers.bulkPut(freshSeed.customers);
+      await localDb.jobs.bulkPut(freshSeed.jobs);
+      await localDb.followups.bulkPut(freshSeed.followups);
+      await localDb.recommendations.bulkPut(freshSeed.recommendations);
+      await localDb.memories.bulkPut(freshSeed.memories);
+      await localDb.activity.bulkPut(freshSeed.activity);
+    }
+  );
+  return freshSeed;
 }

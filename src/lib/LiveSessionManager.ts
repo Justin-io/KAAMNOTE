@@ -1,17 +1,24 @@
-import { Customer, FollowUp, LiveVoiceState, ServiceJob } from '../types/kaamnote';
+import {
+  Customer,
+  FollowUp,
+  LiveVoiceState,
+  MicrophonePermissionState,
+  ServiceJob,
+} from '../types/kaamnote';
 import { detectWakePhraseInTranscript } from '../engines/domainEngines';
 
 export interface LiveSessionCallbacks {
   onStateChange: (state: LiveVoiceState) => void;
   onAudioLevelChange: (rms: number) => void;
+  onMicPermissionChange?: (perm: MicrophonePermissionState) => void;
   onInputTranscript: (text: string) => void;
   onOutputTranscript: (text: string) => void;
   onToolCall: (name: string, args: Record<string, unknown>, result?: Record<string, unknown>) => void;
   onWakeWordDetected: (remainderCommand: string) => void;
+  onDemoSpeechTranscript?: (text: string) => void;
   onError: (message: string) => void;
 }
 
-// Helper: ArrayBuffer (Int16 PCM) -> Base64
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -21,7 +28,6 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return window.btoa(binary);
 }
 
-// Helper: Base64 -> Int16Array (for 24kHz PCM playback)
 function base64ToInt16Array(base64: string): Int16Array {
   const binary = window.atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -29,6 +35,26 @@ function base64ToInt16Array(base64: string): Int16Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Int16Array(bytes.buffer);
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  start: () => void;
+  stop: () => void;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal?: boolean }> }) => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+}
+
+function getSpeechRecognitionCtor(): (new () => BrowserSpeechRecognition) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: new () => BrowserSpeechRecognition;
+    webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
 export class LiveSessionManager {
@@ -46,16 +72,13 @@ export class LiveSessionManager {
   private pushToTalkMode = false;
   private lastWakeActivationMs = 0;
   private wakeWordSensitivity = 0.72;
-  private wakeSpeechRec: {
-    start: () => void;
-    stop: () => void;
-    onresult: ((e: unknown) => void) | null;
-    onerror: ((e: unknown) => void) | null;
-    onend: (() => void) | null;
-  } | null = null;
+  private wakeSpeechRec: BrowserSpeechRecognition | null = null;
+  private demoSpeechRec: BrowserSpeechRecognition | null = null;
   private isWakeMonitorRunning = false;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 2;
+  private disableReconnect = false;
+  private demoAudioMonitorActive = false;
 
   constructor(callbacks: LiveSessionCallbacks) {
     this.callbacks = callbacks;
@@ -68,6 +91,28 @@ export class LiveSessionManager {
 
   public getState(): LiveVoiceState {
     return this.state;
+  }
+
+  public async checkMicrophonePermission(): Promise<MicrophonePermissionState> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.callbacks.onMicPermissionChange?.('unavailable');
+      return 'unavailable';
+    }
+    try {
+      if (navigator.permissions?.query) {
+        const res = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+        const mapped: MicrophonePermissionState =
+          res.state === 'granted' || res.state === 'denied' || res.state === 'prompt'
+            ? res.state
+            : 'unknown';
+        this.callbacks.onMicPermissionChange?.(mapped);
+        return mapped;
+      }
+    } catch {
+      // Permissions API optional in some browsers
+    }
+    this.callbacks.onMicPermissionChange?.('unknown');
+    return 'unknown';
   }
 
   public setWakeWordSensitivity(val: number) {
@@ -126,26 +171,11 @@ export class LiveSessionManager {
     }
     if (this.isWakeMonitorRunning) return;
 
-    const SpeechRecognitionCtor =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
-
-    if (!SpeechRecognitionCtor) {
-      return;
-    }
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionCtor) return;
 
     try {
-      const rec = new SpeechRecognitionCtor() as {
-        continuous: boolean;
-        interimResults: boolean;
-        lang: string;
-        start: () => void;
-        stop: () => void;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: ((e: unknown) => void) | null;
-        onend: (() => void) | null;
-      };
+      const rec = new SpeechRecognitionCtor();
       rec.continuous = true;
       rec.interimResults = true;
       rec.lang = 'en-IN';
@@ -172,8 +202,11 @@ export class LiveSessionManager {
         }
       };
 
-      rec.onerror = () => {
-        // Quiet fallback when mic permission not yet granted
+      rec.onerror = (ev) => {
+        if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
+          this.callbacks.onMicPermissionChange?.('denied');
+          this.stopLocalWakeWordMonitor();
+        }
       };
 
       rec.onend = () => {
@@ -186,7 +219,7 @@ export class LiveSessionManager {
         }
       };
 
-      this.wakeSpeechRec = rec as unknown as typeof this.wakeSpeechRec;
+      this.wakeSpeechRec = rec;
       this.isWakeMonitorRunning = true;
       rec.start();
     } catch {
@@ -207,46 +240,22 @@ export class LiveSessionManager {
   }
 
   /**
-   * Triggers a foreground wake-word activation ("Hey KAAMNOTE") and connects the Live session.
+   * Starts local Demo Mode microphone capture (AudioWorklet waveform + optional browser SpeechRecognition).
+   * Never connects to Gemini Live or sends idle audio over the network.
    */
-  public async triggerWakeWordActivation(
-    uid: string,
-    token: string | null,
-    contextData: { customers: Customer[]; jobs: ServiceJob[]; followups: FollowUp[] },
-    initialRemainderText?: string
-  ): Promise<void> {
-    const now = Date.now();
-    if (now - this.lastWakeActivationMs < 2000 && this.isConnectedState()) {
-      return;
-    }
-    this.lastWakeActivationMs = now;
-    this.setState('WAKE_WORD_DETECTED');
-    await this.connectSession(uid, token, contextData, initialRemainderText);
-  }
-
-  /**
-   * Establishes authenticated WebSocket connection to /api/live/ws and starts AudioWorklet 16kHz capture.
-   */
-  public async connectSession(
-    uid: string,
-    token: string | null,
-    contextData: { customers: Customer[]; jobs: ServiceJob[]; followups: FollowUp[] },
-    initialPromptText?: string
-  ): Promise<void> {
+  public async startDemoListeningSession(): Promise<{
+    micActive: boolean;
+    speechApiSupported: boolean;
+    errorMessage?: string;
+  }> {
     this.stopLocalWakeWordMonitor();
-    this.setState('CONNECTING');
+    this.releaseAudioResources();
+    this.setState('LISTENING');
 
-    try {
-      // Set up 24kHz Output AudioContext for gapless model audio playback
-      if (!this.outputAudioCtx || this.outputAudioCtx.state === 'closed') {
-        this.outputAudioCtx = new AudioContext({ sampleRate: 24000 });
-      }
-      if (this.outputAudioCtx.state === 'suspended') {
-        await this.outputAudioCtx.resume();
-      }
-      this.nextPlaybackStartTime = this.outputAudioCtx.currentTime;
+    let micActive = false;
+    let errorMessage: string | undefined;
 
-      // Request microphone stream & attach 16kHz AudioWorklet
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
       try {
         this.mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -257,57 +266,199 @@ export class LiveSessionManager {
             autoGainControl: true,
           },
         });
+        this.callbacks.onMicPermissionChange?.('granted');
+        micActive = true;
 
         this.inputAudioCtx = new AudioContext({ sampleRate: 16000 });
         await this.inputAudioCtx.audioWorklet.addModule('/kaamnote-audio-worklet.js');
-
         const source = this.inputAudioCtx.createMediaStreamSource(this.mediaStream);
-        this.workletNode = new AudioWorkletNode(
-          this.inputAudioCtx,
-          'kaamnote-audio-processor'
-        );
+        this.workletNode = new AudioWorkletNode(this.inputAudioCtx, 'kaamnote-audio-processor');
+        this.demoAudioMonitorActive = true;
 
         this.workletNode.port.onmessage = (event) => {
           const data = event.data;
-          if (!data) return;
-
+          if (!data || !this.demoAudioMonitorActive) return;
           if (data.type === 'AUDIO_METRICS') {
             this.callbacks.onAudioLevelChange(data.rms);
             const threshold = 0.045 * (1.3 - this.wakeWordSensitivity);
-            if (data.rms > threshold) {
-              if (this.state === 'ASSISTANT_SPEAKING') {
-                // Barge-in / User interrupts assistant
-                this.interruptPlayback();
-                this.setState('INTERRUPTED');
-              } else if (this.state === 'LISTENING') {
-                this.setState('USER_SPEAKING');
-              }
-            } else if (this.state === 'USER_SPEAKING' && data.rms < threshold * 0.5) {
+            if (data.rms > threshold && this.state === 'LISTENING') {
+              this.setState('USER_SPEAKING');
+            } else if (data.rms < threshold * 0.5 && this.state === 'USER_SPEAKING') {
               this.setState('LISTENING');
-            }
-          } else if (data.type === 'PCM_CHUNK' && data.pcm16) {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
-              if (!this.pushToTalkMode || this.pushToTalkActive) {
-                const base64Audio = arrayBufferToBase64(data.pcm16);
-                this.ws.send(
-                  JSON.stringify({
-                    type: 'AUDIO_IN',
-                    audio: base64Audio,
-                  })
-                );
-              }
             }
           }
         };
-
         source.connect(this.workletNode);
-        this.workletNode.port.postMessage({
-          isStreaming: !this.pushToTalkMode,
-          isMuted: this.isMuted,
-        });
+        this.workletNode.port.postMessage({ isStreaming: false, isMuted: this.isMuted });
+      } catch (err) {
+        const msg = this.classifyMicError(err);
+        errorMessage = msg;
+        this.callbacks.onError(msg);
+      }
+    } else {
+      this.callbacks.onMicPermissionChange?.('unavailable');
+    }
+
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (SpeechRecognitionCtor && (micActive || errorMessage === undefined)) {
+      try {
+        const rec = new SpeechRecognitionCtor();
+        rec.continuous = false;
+        rec.interimResults = false;
+        rec.lang = 'en-IN';
+        rec.onresult = (event) => {
+          const lastIdx = event.results.length - 1;
+          const result = event.results[lastIdx];
+          const text = result?.[0]?.transcript?.trim();
+          if (text) {
+            this.callbacks.onDemoSpeechTranscript?.(text);
+          }
+        };
+        rec.onerror = (ev) => {
+          if (ev?.error === 'not-allowed') {
+            this.callbacks.onMicPermissionChange?.('denied');
+          }
+        };
+        rec.onend = () => {
+          this.demoSpeechRec = null;
+        };
+        this.demoSpeechRec = rec;
+        rec.start();
       } catch {
-        // Microphone unavailable in headless test container or permission denied:
-        // Continue connecting WebSocket so live text/voice utterances and tools still work
+        // Browser speech dictation optional in Demo Mode
+      }
+    }
+
+    return {
+      micActive,
+      speechApiSupported: Boolean(SpeechRecognitionCtor),
+      errorMessage,
+    };
+  }
+
+  private classifyMicError(err: unknown): string {
+    const name = err instanceof DOMException ? err.name : '';
+    const msg = err instanceof Error ? err.message : String(err);
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      this.callbacks.onMicPermissionChange?.('denied');
+      return 'Microphone permission denied. Allow microphone access in browser site settings or use quick utterances / text input.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      this.callbacks.onMicPermissionChange?.('unavailable');
+      return 'No microphone hardware detected. Use quick Malayalam-English utterances or text input.';
+    }
+    this.callbacks.onMicPermissionChange?.('unknown');
+    return `Microphone initialization notice: ${msg}. Continuing with text/prompt input.`;
+  }
+
+  public async triggerWakeWordActivation(
+    uid: string,
+    token: string | null,
+    contextData: { customers: Customer[]; jobs: ServiceJob[]; followups: FollowUp[] },
+    initialRemainderText?: string,
+    liveAiEnabled = false
+  ): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastWakeActivationMs < 2000 && this.isConnectedState()) {
+      return;
+    }
+    this.lastWakeActivationMs = now;
+    this.setState('WAKE_WORD_DETECTED');
+    if (liveAiEnabled) {
+      await this.connectSession(uid, token, contextData, initialRemainderText);
+    } else {
+      await this.startDemoListeningSession();
+    }
+  }
+
+  /**
+   * Establishes authenticated WebSocket connection to /api/live/ws for Live AI Mode
+   * and starts AudioWorklet 16kHz capture.
+   */
+  public async connectSession(
+    uid: string,
+    token: string | null,
+    contextData: { customers: Customer[]; jobs: ServiceJob[]; followups: FollowUp[] },
+    initialPromptText?: string
+  ): Promise<void> {
+    this.stopLocalWakeWordMonitor();
+    this.releaseAudioResources();
+    this.disableReconnect = false;
+    this.setState('CONNECTING');
+
+    try {
+      if (!this.outputAudioCtx || this.outputAudioCtx.state === 'closed') {
+        this.outputAudioCtx = new AudioContext({ sampleRate: 24000 });
+      }
+      if (this.outputAudioCtx.state === 'suspended') {
+        await this.outputAudioCtx.resume();
+      }
+      this.nextPlaybackStartTime = this.outputAudioCtx.currentTime;
+
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+        try {
+          this.mediaStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              sampleRate: 16000,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          this.callbacks.onMicPermissionChange?.('granted');
+
+          this.inputAudioCtx = new AudioContext({ sampleRate: 16000 });
+          await this.inputAudioCtx.audioWorklet.addModule('/kaamnote-audio-worklet.js');
+
+          const source = this.inputAudioCtx.createMediaStreamSource(this.mediaStream);
+          this.workletNode = new AudioWorkletNode(
+            this.inputAudioCtx,
+            'kaamnote-audio-processor'
+          );
+
+          this.workletNode.port.onmessage = (event) => {
+            const data = event.data;
+            if (!data) return;
+
+            if (data.type === 'AUDIO_METRICS') {
+              this.callbacks.onAudioLevelChange(data.rms);
+              const threshold = 0.045 * (1.3 - this.wakeWordSensitivity);
+              if (data.rms > threshold) {
+                if (this.state === 'ASSISTANT_SPEAKING') {
+                  this.interruptPlayback();
+                  this.setState('INTERRUPTED');
+                } else if (this.state === 'LISTENING') {
+                  this.setState('USER_SPEAKING');
+                }
+              } else if (this.state === 'USER_SPEAKING' && data.rms < threshold * 0.5) {
+                this.setState('LISTENING');
+              }
+            } else if (data.type === 'PCM_CHUNK' && data.pcm16) {
+              if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
+                if (!this.pushToTalkMode || this.pushToTalkActive) {
+                  const base64Audio = arrayBufferToBase64(data.pcm16);
+                  this.ws.send(
+                    JSON.stringify({
+                      type: 'AUDIO_IN',
+                      audio: base64Audio,
+                    })
+                  );
+                }
+              }
+            }
+          };
+
+          source.connect(this.workletNode);
+          this.workletNode.port.postMessage({
+            isStreaming: !this.pushToTalkMode,
+            isMuted: this.isMuted,
+          });
+        } catch (micErr) {
+          this.callbacks.onError(this.classifyMicError(micErr));
+        }
+      } else {
+        this.callbacks.onMicPermissionChange?.('unavailable');
       }
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -368,18 +519,30 @@ export class LiveSessionManager {
               }
               break;
             case 'ERROR':
+              if (msg.code === 'LIVE_AI_NOT_CONFIGURED') {
+                this.disableReconnect = true;
+              }
+              this.releaseAudioResources();
               this.setState('ERROR');
               this.callbacks.onError(msg.message || 'Live voice session error');
               break;
             case 'SESSION_CLOSED':
-              if (this.state !== 'IDLE' && this.reconnectAttempts < this.maxReconnectAttempts) {
+              if (
+                !this.disableReconnect &&
+                this.state !== 'IDLE' &&
+                this.state !== 'ERROR' &&
+                this.reconnectAttempts < this.maxReconnectAttempts
+              ) {
                 this.reconnectAttempts++;
                 this.setState('RECONNECTING');
                 setTimeout(() => {
                   this.connectSession(uid, token, contextData);
                 }, 1500);
               } else {
-                this.setState('IDLE');
+                this.releaseAudioResources();
+                if (this.state !== 'ERROR') {
+                  this.setState('IDLE');
+                }
               }
               break;
           }
@@ -389,16 +552,19 @@ export class LiveSessionManager {
       };
 
       this.ws.onerror = () => {
+        this.releaseAudioResources();
         this.setState('ERROR');
         this.callbacks.onError('WebSocket connection error to Live Session manager.');
       };
 
       this.ws.onclose = () => {
+        this.releaseAudioResources();
         if (this.state !== 'IDLE' && this.state !== 'ERROR') {
           this.setState('IDLE');
         }
       };
     } catch (error) {
+      this.releaseAudioResources();
       this.setState('ERROR');
       this.callbacks.onError(
         error instanceof Error ? error.message : 'Failed to initialize audio session.'
@@ -420,9 +586,6 @@ export class LiveSessionManager {
     }
   }
 
-  /**
-   * Gapless 24kHz 16-bit PCM scheduling using nextPlaybackStartTime
-   */
   private schedulePcm24kPlayback(base64Audio: string): void {
     if (!this.outputAudioCtx) return;
     const pcm16 = base64ToInt16Array(base64Audio);
@@ -468,11 +631,23 @@ export class LiveSessionManager {
     }
   }
 
-  public disconnectSession(): void {
-    this.interruptPlayback();
+  private releaseAudioResources(): void {
+    this.demoAudioMonitorActive = false;
+    if (this.demoSpeechRec) {
+      try {
+        this.demoSpeechRec.stop();
+      } catch {
+        // Ignore
+      }
+      this.demoSpeechRec = null;
+    }
     if (this.workletNode) {
-      this.workletNode.port.postMessage({ isStreaming: false });
-      this.workletNode.disconnect();
+      try {
+        this.workletNode.port.postMessage({ isStreaming: false });
+        this.workletNode.disconnect();
+      } catch {
+        // Ignore
+      }
       this.workletNode = null;
     }
     if (this.mediaStream) {
@@ -483,11 +658,21 @@ export class LiveSessionManager {
       this.inputAudioCtx.close().catch(() => {});
       this.inputAudioCtx = null;
     }
+    this.callbacks.onAudioLevelChange(0);
+  }
+
+  public disconnectSession(): void {
+    this.disableReconnect = true;
+    this.interruptPlayback();
+    this.releaseAudioResources();
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore
+      }
       this.ws = null;
     }
-    this.callbacks.onAudioLevelChange(0);
     this.setState('IDLE');
   }
 }
